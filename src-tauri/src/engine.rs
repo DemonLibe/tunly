@@ -78,17 +78,6 @@ impl Core {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // Если приложение упадёт или его убьют сигналом, RunEvent::Exit не
-        // наступит — пусть ядро завершится само, а не держит TUN и маршруты.
-        // (Сигнал привязан к потоку-родителю; рабочие потоки tokio живут
-        // столько же, сколько рантайм.)
-        #[cfg(target_os = "linux")]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
-        }
         let mut child = cmd.spawn().map_err(|e| spawn_error(bin, e))?;
         if let Some(out) = child.stdout.take() {
             self.pipe_logs(out, sink.clone());
@@ -191,17 +180,28 @@ impl Core {
     }
 }
 
-fn core_command(bin: &Path) -> Command {
+pub(crate) fn core_command(bin: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(bin);
     // sing-box — консольная программа: без этого флага на Windows при каждом
     // подключении мелькало бы окно консоли.
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                                     // Если приложение упадёт или его убьют сигналом, RunEvent::Exit не
+                                     // наступит — пусть ядро завершится само, а не держит TUN и маршруты.
+                                     // (Сигнал привязан к потоку-родителю; рабочие потоки tokio живут
+                                     // столько же, сколько рантайм.)
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
     cmd
 }
 
-fn spawn_error(bin: &Path, e: std::io::Error) -> String {
+pub(crate) fn spawn_error(bin: &Path, e: std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::NotFound {
         format!(
             "Не найден sing-box ({}). Выполните `pnpm fetch-core` или укажите путь в переменной TUNLY_SINGBOX.",

@@ -1,6 +1,6 @@
 [package]
 name = "tunly"
-version = "0.1.1"
+version = "0.1.2"
 description = "Удобный VPN-клиент на базе sing-box"
 edition = "2021"
 

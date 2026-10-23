@@ -46,12 +46,12 @@ pub fn build_config(
     if let [single] = profiles {
         push_server(&single.server, PROXY, &mut outbounds, &mut endpoints);
     } else {
-        let tags: Vec<String> = (0..profiles.len()).map(|i| format!("server-{i}")).collect();
+        let tags: Vec<String> = (0..profiles.len()).map(server_tag).collect();
         outbounds.push(json!({
             "type": "urltest",
             "tag": PROXY,
             "outbounds": tags,
-            "url": "https://www.gstatic.com/generate_204",
+            "url": PROBE_URL,
             "interval": "3m",
             "tolerance": 50,
         }));
@@ -102,6 +102,43 @@ pub fn build_config(
         config["endpoints"] = Value::Array(endpoints);
     }
     Ok(config)
+}
+
+/// Адрес для замера задержки — тот же, что у `urltest` в режиме «Авто».
+pub const PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+
+pub fn server_tag(i: usize) -> String {
+    format!("server-{i}")
+}
+
+/// Конфиг временного экземпляра sing-box для замера «реальной задержки»:
+/// каждый сервер — отдельный outbound, без TUN и входящих соединений, плюс
+/// Clash API, через который запрашивается задержка. `auto_detect_interface`
+/// уводит замер мимо TUN основного подключения, если VPN уже включён.
+pub fn build_probe_config(profiles: &[&Profile], controller: &str, secret: &str) -> Value {
+    let mut outbounds = Vec::new();
+    let mut endpoints = Vec::new();
+    for (i, p) in profiles.iter().enumerate() {
+        push_server(&p.server, &server_tag(i), &mut outbounds, &mut endpoints);
+    }
+    outbounds.push(json!({ "type": "direct", "tag": DIRECT }));
+    let mut config = json!({
+        "log": { "level": "warn" },
+        "dns": { "servers": [{ "type": "local", "tag": DNS_LOCAL }] },
+        "outbounds": outbounds,
+        "route": {
+            "final": DIRECT,
+            "auto_detect_interface": true,
+            "default_domain_resolver": DNS_LOCAL,
+        },
+        "experimental": {
+            "clash_api": { "external_controller": controller, "secret": secret },
+        },
+    });
+    if !endpoints.is_empty() {
+        config["endpoints"] = Value::Array(endpoints);
+    }
+    config
 }
 
 fn push_server(server: &Server, tag: &str, outbounds: &mut Vec<Value>, endpoints: &mut Vec<Value>) {
@@ -446,8 +483,14 @@ wireguard://yAnz5TF%2BlXXJte14tji3zlMNq%2Bhd2rYUIgJBgB3fBmk%3D@162.159.192.1:240
         ];
         let dir = std::env::temp_dir().join(format!("tunly-check-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (i, (selection, routing)) in variants.iter().enumerate() {
-            let cfg = build_config(selection, routing, &BuildOptions::default()).unwrap();
+        let mut configs: Vec<Value> = variants
+            .iter()
+            .map(|(selection, routing)| {
+                build_config(selection, routing, &BuildOptions::default()).unwrap()
+            })
+            .collect();
+        configs.push(build_probe_config(&refs, "127.0.0.1:9090", "secret"));
+        for (i, cfg) in configs.iter().enumerate() {
             let path = dir.join(format!("config-{i}.json"));
             std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
             let out = std::process::Command::new(&bin)
@@ -461,6 +504,19 @@ wireguard://yAnz5TF%2BlXXJte14tji3zlMNq%2Bhd2rYUIgJBgB3fBmk%3D@162.159.192.1:240
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn probe_config_lists_every_server() {
+        let all = profiles();
+        let refs: Vec<&Profile> = all.iter().collect();
+        let cfg = build_probe_config(&refs, "127.0.0.1:9090", "s3cret");
+        assert!(cfg.get("inbounds").is_none());
+        assert_eq!(cfg["outbounds"][0]["tag"], "server-0");
+        assert_eq!(cfg["outbounds"][1]["tag"], "server-1");
+        assert_eq!(cfg["endpoints"][0]["tag"], "server-2");
+        assert_eq!(cfg["route"]["auto_detect_interface"], true);
+        assert_eq!(cfg["experimental"]["clash_api"]["secret"], "s3cret");
     }
 
     #[test]

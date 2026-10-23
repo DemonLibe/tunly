@@ -1,5 +1,5 @@
 import { CSSProperties, useEffect, useState } from "react";
-import { api, AppState, describeServer, Profile, Selection } from "../api";
+import { api, AppState, describeServer, errorText, Profile, Selection } from "../api";
 import type { Run } from "../App";
 import { badgeHue, countryOf } from "../country";
 import { BoltIcon, GaugeIcon, GlobeIcon, PowerIcon, RefreshIcon, TrashIcon } from "../icons";
@@ -13,23 +13,35 @@ interface Props {
   goImport: () => void;
 }
 
+// Результаты замера живут дольше компонента: экран пересоздаётся при каждой
+// смене вкладки, и без этого задержки пропадали бы и мерились заново.
+let pingCache: { key: string; pings: Record<string, number | null> } = { key: "", pings: {} };
+
 export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goImport }: Props) {
-  const [pings, setPings] = useState<Record<string, number | null>>({});
+  const profilesKey = state.profiles.map((p) => p.id).join(",");
+  const [pings, setPings] = useState(pingCache.pings);
   const [pinging, setPinging] = useState(false);
+  const [pingError, setPingError] = useState<string | null>(null);
 
   const measure = async () => {
     setPinging(true);
+    setPingError(null);
     try {
-      setPings(await api.pingAll());
+      const result = await api.pingAll();
+      pingCache = { key: profilesKey, pings: result };
+      setPings(result);
+    } catch (e) {
+      setPingError(errorText(e));
     } finally {
       setPinging(false);
     }
   };
 
-  // Замер при открытии, пока VPN выключен (иначе пинг пойдёт через туннель).
+  // Автозамер — только когда изменился список серверов. Работает и при
+  // включённом VPN: замер идёт мимо туннеля, напрямую через каждый сервер.
   useEffect(() => {
-    if (!state.connected && state.profiles.length > 0) measure();
-  }, [state.profiles.length]);
+    if (state.profiles.length > 0 && pingCache.key !== profilesKey) measure();
+  }, [profilesKey]);
 
   const choose = (selection: Selection) =>
     run(async () => {
@@ -124,8 +136,8 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
           <button
             className="icon-btn"
             onClick={measure}
-            disabled={pinging || state.connected}
-            title={state.connected ? "Отключитесь, чтобы измерить пинг напрямую" : "Проверить пинг"}
+            disabled={pinging}
+            title="Проверить задержку серверов"
           >
             <span className={pinging ? "spin" : ""}>
               <GaugeIcon size={18} />
@@ -148,6 +160,7 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
           )}
         </div>
       </section>
+      {pingError && <div className="alert error">Не удалось измерить задержку: {pingError}</div>}
 
       <ul className="servers">
         <li className={isSelected({ kind: "auto" }) ? "selected" : ""} onClick={() => !busy && choose({ kind: "auto" })}>
@@ -187,7 +200,7 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
                     <div className="name">{countryOf(p.name).label}</div>
                     <div className="meta">{describeServer(p.server)}</div>
                   </div>
-                  <Ping value={pings[p.id]} udp={p.server.protocol === "wireguard"} />
+                  <Ping value={pings[p.id]} pending={pinging && !(p.id in pings)} />
                   {!p.subscriptionId && (
                     <button
                       className="icon-btn ghost danger"
@@ -242,26 +255,27 @@ function Timer({ since }: { since: number }) {
   );
 }
 
-function Ping({ value, udp }: { value: number | null | undefined; udp: boolean }) {
-  if (udp) {
+/** «Реальная задержка»: время HEAD-запроса через сервер, а не TCP-пинг до IP. */
+function Ping({ value, pending }: { value: number | null | undefined; pending: boolean }) {
+  if (pending) return <span className="ping muted">…</span>;
+  if (value === undefined) return null;
+  if (value === null) {
     return (
-      <span className="ping muted" title="WireGuard работает по UDP — скорость оценивает режим «Авто»">
-        UDP
+      <span className="ping bad" title="Запрос через сервер не прошёл за 5 секунд">
+        нет связи
       </span>
     );
   }
-  if (value === undefined) return null;
-  if (value === null) return <span className="ping bad">—</span>;
-  const level = value < 150 ? "good" : value < 400 ? "ok" : "bad";
+  const level = value < 300 ? "good" : value < 800 ? "ok" : "bad";
   const bars = level === "good" ? 3 : level === "ok" ? 2 : 1;
   return (
-    <span className={`ping ${level}`} title={`${value} мс`}>
+    <span className={`ping ${level}`} title="Реальная задержка: запрос через этот сервер">
       <span className="bars">
         {[1, 2, 3].map((i) => (
           <i key={i} className={i <= bars ? "lit" : ""} />
         ))}
       </span>
-      {value}
+      {value} мс
     </span>
   );
 }

@@ -1,9 +1,6 @@
-//! Сетевые утилиты: загрузка подписок и замер задержки до серверов.
+//! Загрузка подписок.
 
-use std::time::{Duration, Instant};
-
-use tokio::net::{lookup_host, TcpStream};
-use tokio::time::timeout;
+use std::time::Duration;
 
 use crate::profile::decode_base64;
 
@@ -84,20 +81,4 @@ fn is_certificate_error(detail: &str) -> bool {
     ]
     .iter()
     .any(|k| d.contains(k))
-}
-
-/// Время установки TCP-соединения в миллисекундах; `None` — сервер недоступен.
-/// Для WireGuard (UDP) так не измерить — там выбор делает `urltest` в sing-box.
-pub async fn tcp_ping(host: &str, port: u16) -> Option<u32> {
-    let addr = timeout(Duration::from_secs(3), lookup_host((host, port)))
-        .await
-        .ok()?
-        .ok()?
-        .next()?;
-    let start = Instant::now();
-    timeout(Duration::from_secs(3), TcpStream::connect(addr))
-        .await
-        .ok()?
-        .ok()?;
-    Some(start.elapsed().as_millis().max(1) as u32)
 }

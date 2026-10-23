@@ -1,5 +1,6 @@
 mod engine;
 mod net;
+mod probe;
 mod profile;
 mod routing;
 mod singbox;
@@ -164,22 +165,24 @@ fn set_proxy_only(ctx: State<'_, AppCtx>, value: bool) -> Result<(), String> {
 
 #[tauri::command]
 async fn ping_all(ctx: State<'_, AppCtx>) -> Result<HashMap<String, Option<u32>>, String> {
-    let targets: Vec<(String, Profile)> = ctx
-        .store
-        .lock()
-        .unwrap()
-        .profiles
-        .iter()
-        .map(|p| (p.id.clone(), p.clone()))
-        .collect();
-    let pings = futures::future::join_all(targets.iter().map(|(_, p)| async {
-        match &p.server {
-            profile::Server::Vless(v) => net::tcp_ping(&v.host, v.port).await,
-            profile::Server::Wireguard(_) => None,
-        }
-    }))
-    .await;
-    Ok(targets.into_iter().map(|(id, _)| id).zip(pings).collect())
+    let profiles: Vec<Profile> = ctx.store.lock().unwrap().profiles.clone();
+    if profiles.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let refs: Vec<&Profile> = profiles.iter().collect();
+    let tags: Vec<String> = (0..refs.len()).map(singbox::server_tag).collect();
+    let probe = probe::Probe::new()?;
+    let config = singbox::build_probe_config(&refs, &probe.controller(), probe.secret());
+    let delays = probe
+        .run(
+            &Core::binary(),
+            &ctx.workdir,
+            &config,
+            &tags,
+            singbox::PROBE_URL,
+        )
+        .await?;
+    Ok(profiles.into_iter().map(|p| p.id).zip(delays).collect())
 }
 
 #[tauri::command]
