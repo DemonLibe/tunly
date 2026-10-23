@@ -23,7 +23,7 @@
 Собираются в GitHub Actions (`.github/workflows/release.yml`) на настоящих macOS- и Windows-машинах:
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0   # сборка + черновик релиза с .dmg, .exe и .msi
+git push origin main:release   # сборка Mac + Windows и релиз v<версия из tauri.conf.json>
 ```
 
 Или вручную: **Actions → Release → Run workflow**; установщики появятся в артефактах запуска.
