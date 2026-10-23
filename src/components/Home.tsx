@@ -1,0 +1,267 @@
+import { CSSProperties, useEffect, useState } from "react";
+import { api, AppState, describeServer, Profile, Selection } from "../api";
+import type { Run } from "../App";
+import { badgeHue, countryOf } from "../country";
+import { BoltIcon, GaugeIcon, GlobeIcon, PowerIcon, RefreshIcon, TrashIcon } from "../icons";
+
+interface Props {
+  state: AppState;
+  busy: boolean;
+  run: Run;
+  connectedSince: number | null;
+  reconnectIfNeeded: () => Promise<void>;
+  goImport: () => void;
+}
+
+export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goImport }: Props) {
+  const [pings, setPings] = useState<Record<string, number | null>>({});
+  const [pinging, setPinging] = useState(false);
+
+  const measure = async () => {
+    setPinging(true);
+    try {
+      setPings(await api.pingAll());
+    } finally {
+      setPinging(false);
+    }
+  };
+
+  // Замер при открытии, пока VPN выключен (иначе пинг пойдёт через туннель).
+  useEffect(() => {
+    if (!state.connected && state.profiles.length > 0) measure();
+  }, [state.profiles.length]);
+
+  const choose = (selection: Selection) =>
+    run(async () => {
+      await api.select(selection);
+      await reconnectIfNeeded();
+    });
+
+  const toggle = () => run(() => (state.connected ? api.disconnect() : api.connect()));
+
+  const isSelected = (s: Selection) =>
+    s.kind === state.selected.kind &&
+    (s.kind === "auto" || (state.selected.kind === "profile" && state.selected.id === s.id));
+
+  if (state.profiles.length === 0) {
+    return (
+      <div className="empty">
+        <div className="empty-art">
+          <GlobeIcon size={44} />
+        </div>
+        <h2>Добавьте первый сервер</h2>
+        <p className="muted">
+          Вставьте ссылку vless:// или wireguard://, ссылку на подписку или отсканируйте QR-код.
+        </p>
+        <button className="primary big" onClick={goImport}>
+          Добавить сервер
+        </button>
+      </div>
+    );
+  }
+
+  const selectedProfile =
+    state.selected.kind === "profile"
+      ? state.profiles.find((p) => state.selected.kind === "profile" && p.id === state.selected.id)
+      : undefined;
+
+  const groups: { title: string; subId?: string; items: Profile[] }[] = [
+    { title: "Мои серверы", items: state.profiles.filter((p) => !p.subscriptionId) },
+    ...state.subscriptions.map((s) => ({
+      title: s.name,
+      subId: s.id,
+      items: state.profiles.filter((p) => p.subscriptionId === s.id),
+    })),
+  ].filter((g) => g.items.length > 0);
+
+  const statusText = busy ? (state.connected ? "Переключение…" : "Подключение…") : state.connected ? "Подключено" : "Не подключено";
+
+  return (
+    <>
+      <section className="hero">
+        <div className={`power-wrap ${state.connected ? "on" : ""} ${busy ? "busy" : ""}`}>
+          <span className="ring r1" />
+          <span className="ring r2" />
+          <button
+            className="power"
+            onClick={toggle}
+            disabled={busy}
+            aria-label={state.connected ? "Отключить" : "Подключить"}
+          >
+            <PowerIcon size={52} />
+          </button>
+        </div>
+        <div className="status">{statusText}</div>
+        <div className="status-sub">
+          {state.connected && connectedSince ? <Timer since={connectedSince} /> : "Нажмите, чтобы подключиться"}
+        </div>
+        {state.proxyOnly && state.connected && (
+          <div className="chip">Системный прокси · 127.0.0.1:2080</div>
+        )}
+      </section>
+
+      <section className="current card">
+        {selectedProfile ? (
+          <>
+            <Badge name={selectedProfile.name} />
+            <div className="grow">
+              <div className="caption">Сервер</div>
+              <div className="title">{countryOf(selectedProfile.name).label}</div>
+            </div>
+          </>
+        ) : (
+          <>
+            <span className="badge auto">
+              <BoltIcon size={18} />
+            </span>
+            <div className="grow">
+              <div className="caption">Сервер</div>
+              <div className="title">Авто — самый быстрый</div>
+            </div>
+          </>
+        )}
+        <div className="current-actions">
+          <button
+            className="icon-btn"
+            onClick={measure}
+            disabled={pinging || state.connected}
+            title={state.connected ? "Отключитесь, чтобы измерить пинг напрямую" : "Проверить пинг"}
+          >
+            <span className={pinging ? "spin" : ""}>
+              <GaugeIcon size={18} />
+            </span>
+          </button>
+          {state.subscriptions.length > 0 && (
+            <button
+              className="icon-btn"
+              title="Обновить подписки"
+              disabled={busy}
+              onClick={() =>
+                run(async () => {
+                  const errors = await api.refreshSubscriptions();
+                  if (errors.length) throw errors.join("\n");
+                }, "Подписки обновлены")
+              }
+            >
+              <RefreshIcon size={18} />
+            </button>
+          )}
+        </div>
+      </section>
+
+      <ul className="servers">
+        <li className={isSelected({ kind: "auto" }) ? "selected" : ""} onClick={() => !busy && choose({ kind: "auto" })}>
+          <span className="badge auto">
+            <BoltIcon size={18} />
+          </span>
+          <div className="grow">
+            <div className="name">Авто</div>
+            <div className="meta">Лучший из {state.profiles.length} · проверка каждые 3 мин</div>
+          </div>
+          <span className="radio" />
+        </li>
+      </ul>
+
+      {groups.map((g) => (
+        <section key={g.subId ?? "manual"}>
+          <div className="group-title">
+            <span>{g.title}</span>
+            {g.subId && (
+              <button
+                className="link danger"
+                onClick={() =>
+                  confirm(`Удалить подписку «${g.title}» и все её серверы?`) && run(() => api.deleteSubscription(g.subId!))
+                }
+              >
+                Удалить подписку
+              </button>
+            )}
+          </div>
+          <ul className="servers">
+            {g.items.map((p) => {
+              const sel: Selection = { kind: "profile", id: p.id };
+              return (
+                <li key={p.id} className={isSelected(sel) ? "selected" : ""} onClick={() => !busy && choose(sel)}>
+                  <Badge name={p.name} />
+                  <div className="grow">
+                    <div className="name">{countryOf(p.name).label}</div>
+                    <div className="meta">{describeServer(p.server)}</div>
+                  </div>
+                  <Ping value={pings[p.id]} udp={p.server.protocol === "wireguard"} />
+                  {!p.subscriptionId && (
+                    <button
+                      className="icon-btn ghost danger"
+                      title="Удалить"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (confirm(`Удалить «${p.name}»?`)) run(() => api.deleteProfile(p.id));
+                      }}
+                    >
+                      <TrashIcon size={16} />
+                    </button>
+                  )}
+                  <span className="radio" />
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
+    </>
+  );
+}
+
+function Badge({ name }: { name: string }) {
+  const { code } = countryOf(name);
+  if (!code) {
+    return (
+      <span className="badge">
+        <GlobeIcon size={18} />
+      </span>
+    );
+  }
+  return (
+    <span className="badge" style={{ "--hue": badgeHue(code) } as CSSProperties}>
+      {code}
+    </span>
+  );
+}
+
+function Timer({ since }: { since: number }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  const s = Math.max(0, Math.floor((now - since) / 1000));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    <span className="timer">
+      {pad(Math.floor(s / 3600))}:{pad(Math.floor((s % 3600) / 60))}:{pad(s % 60)}
+    </span>
+  );
+}
+
+function Ping({ value, udp }: { value: number | null | undefined; udp: boolean }) {
+  if (udp) {
+    return (
+      <span className="ping muted" title="WireGuard работает по UDP — скорость оценивает режим «Авто»">
+        UDP
+      </span>
+    );
+  }
+  if (value === undefined) return null;
+  if (value === null) return <span className="ping bad">—</span>;
+  const level = value < 150 ? "good" : value < 400 ? "ok" : "bad";
+  const bars = level === "good" ? 3 : level === "ok" ? 2 : 1;
+  return (
+    <span className={`ping ${level}`} title={`${value} мс`}>
+      <span className="bars">
+        {[1, 2, 3].map((i) => (
+          <i key={i} className={i <= bars ? "lit" : ""} />
+        ))}
+      </span>
+      {value}
+    </span>
+  );
+}

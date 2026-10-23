@@ -1,0 +1,470 @@
+//! Генерация конфигурации sing-box (формат 1.12+, проверено на 1.14).
+
+use serde_json::{json, Value};
+
+use crate::profile::{Profile, Security, Server, Transport, Vless, WireGuard};
+use crate::routing::{RoutingSettings, SplitMode};
+
+/// Тег исходящего соединения, через которое идёт «VPN-трафик»: либо сам
+/// сервер, либо группа `urltest`, выбирающая самый быстрый из нескольких.
+pub const PROXY: &str = "proxy";
+const DIRECT: &str = "direct";
+const DNS_REMOTE: &str = "dns-remote";
+const DNS_LOCAL: &str = "dns-local";
+
+const RU_SUFFIXES: [&str; 3] = ["ru", "su", "xn--p1ai"];
+const RU_GEOSITE: &str = "geosite-category-ru";
+const RU_GEOIP: &str = "geoip-ru";
+
+pub struct BuildOptions {
+    /// Перехватывать весь трафик системы через TUN (нужны права администратора).
+    pub tun: bool,
+    /// Локальный HTTP/SOCKS-прокси на 127.0.0.1.
+    pub mixed_port: u16,
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        Self {
+            tun: true,
+            mixed_port: 2080,
+        }
+    }
+}
+
+pub fn build_config(
+    profiles: &[&Profile],
+    routing: &RoutingSettings,
+    opts: &BuildOptions,
+) -> Result<Value, String> {
+    if profiles.is_empty() {
+        return Err("Нет серверов для подключения — сначала импортируйте ссылку".into());
+    }
+
+    let mut outbounds = Vec::new();
+    let mut endpoints = Vec::new();
+    if let [single] = profiles {
+        push_server(&single.server, PROXY, &mut outbounds, &mut endpoints);
+    } else {
+        let tags: Vec<String> = (0..profiles.len()).map(|i| format!("server-{i}")).collect();
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": PROXY,
+            "outbounds": tags,
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "3m",
+            "tolerance": 50,
+        }));
+        for (p, tag) in profiles.iter().zip(&tags) {
+            push_server(&p.server, tag, &mut outbounds, &mut endpoints);
+        }
+    }
+    outbounds.push(json!({ "type": "direct", "tag": DIRECT }));
+
+    let mut inbounds = vec![json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": "127.0.0.1",
+        "listen_port": opts.mixed_port,
+    })];
+    // Без TUN трафик системы направляем через системный прокси. sing-box умеет
+    // ставить его сам; на Linux это зависит от окружения рабочего стола, и там
+    // прокси настраивается в программах вручную.
+    if !opts.tun && cfg!(any(windows, target_os = "macos")) {
+        inbounds[0]["set_system_proxy"] = json!(true);
+    }
+    if opts.tun {
+        inbounds.insert(
+            0,
+            json!({
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "tunly0",
+                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                "mtu": 9000,
+                "auto_route": true,
+                "strict_route": true,
+                "stack": "mixed",
+            }),
+        );
+    }
+
+    let mut config = json!({
+        "log": { "level": "info", "timestamp": true },
+        "dns": dns(routing),
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": route(routing),
+        "http_clients": [{ "tag": "via-proxy", "detour": PROXY }],
+        "experimental": { "cache_file": { "enabled": true } },
+    });
+    if !endpoints.is_empty() {
+        config["endpoints"] = Value::Array(endpoints);
+    }
+    Ok(config)
+}
+
+fn push_server(server: &Server, tag: &str, outbounds: &mut Vec<Value>, endpoints: &mut Vec<Value>) {
+    match server {
+        Server::Vless(v) => outbounds.push(vless_outbound(v, tag)),
+        // С 1.11 WireGuard — это endpoint, а не outbound.
+        Server::Wireguard(w) => endpoints.push(wireguard_endpoint(w, tag)),
+    }
+}
+
+fn vless_outbound(v: &Vless, tag: &str) -> Value {
+    let mut out = json!({
+        "type": "vless",
+        "tag": tag,
+        "server": v.host,
+        "server_port": v.port,
+        "uuid": v.uuid,
+        "packet_encoding": "xudp",
+    });
+    if let Some(flow) = v.flow.as_deref().filter(|f| !f.is_empty()) {
+        out["flow"] = json!(flow);
+    }
+
+    if v.security != Security::None {
+        let mut tls = json!({
+            "enabled": true,
+            "server_name": v.sni.as_deref().unwrap_or(&v.host),
+        });
+        if v.insecure {
+            tls["insecure"] = json!(true);
+        }
+        if !v.alpn.is_empty() {
+            tls["alpn"] = json!(v.alpn);
+        }
+        // Reality работает только поверх uTLS.
+        let fingerprint = v
+            .fingerprint
+            .clone()
+            .or_else(|| (v.security == Security::Reality).then(|| "chrome".into()));
+        if let Some(fp) = fingerprint {
+            tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
+        }
+        if v.security == Security::Reality {
+            tls["reality"] = json!({
+                "enabled": true,
+                "public_key": v.public_key,
+                "short_id": v.short_id.as_deref().unwrap_or(""),
+            });
+        }
+        out["tls"] = tls;
+    }
+
+    match &v.transport {
+        Transport::Tcp => {}
+        Transport::Ws { path, host } => {
+            let (path, early_data) = split_early_data(path);
+            let mut t = json!({ "type": "ws", "path": path });
+            if let Some(host) = host {
+                t["headers"] = json!({ "Host": host });
+            }
+            if let Some(ed) = early_data {
+                t["max_early_data"] = json!(ed);
+                t["early_data_header_name"] = json!("Sec-WebSocket-Protocol");
+            }
+            out["transport"] = t;
+        }
+        Transport::Grpc { service_name } => {
+            out["transport"] = json!({ "type": "grpc", "service_name": service_name });
+        }
+        Transport::Httpupgrade { path, host } => {
+            let mut t = json!({ "type": "httpupgrade", "path": path });
+            if let Some(host) = host {
+                t["host"] = json!(host);
+            }
+            out["transport"] = t;
+        }
+    }
+    out
+}
+
+/// Xray передаёт early data как `?ed=2048` в пути WebSocket, а sing-box —
+/// отдельными полями.
+fn split_early_data(path: &str) -> (String, Option<u32>) {
+    let Some((base, query)) = path.split_once('?') else {
+        return (path.to_string(), None);
+    };
+    let mut early_data = None;
+    let rest: Vec<&str> = query
+        .split('&')
+        .filter(|kv| match kv.strip_prefix("ed=").map(str::parse::<u32>) {
+            Some(Ok(n)) => {
+                early_data = Some(n);
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    let path = if rest.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", rest.join("&"))
+    };
+    (path, early_data)
+}
+
+fn wireguard_endpoint(w: &WireGuard, tag: &str) -> Value {
+    let mut peer = json!({
+        "address": w.host,
+        "port": w.port,
+        "public_key": w.peer_public_key,
+        "allowed_ips": w.allowed_ips,
+    });
+    if let Some(psk) = &w.pre_shared_key {
+        peer["pre_shared_key"] = json!(psk);
+    }
+    if let Some(reserved) = &w.reserved {
+        peer["reserved"] = json!(reserved);
+    }
+    if let Some(keepalive) = w.keepalive {
+        peer["persistent_keepalive_interval"] = json!(keepalive);
+    }
+    json!({
+        "type": "wireguard",
+        "tag": tag,
+        "mtu": w.mtu.unwrap_or(1408),
+        "address": w.address,
+        "private_key": w.private_key,
+        "peers": [peer],
+    })
+}
+
+/// Куда отправлять то, что перечислено в списках пользователя, и всё остальное.
+fn targets(mode: SplitMode) -> (&'static str, &'static str) {
+    match mode {
+        SplitMode::Bypass => (DIRECT, PROXY),
+        SplitMode::Only => (PROXY, DIRECT),
+    }
+}
+
+fn route(r: &RoutingSettings) -> Value {
+    let (listed, fallback) = targets(r.mode);
+    let mut rules = vec![
+        json!({ "action": "sniff" }),
+        json!({ "protocol": "dns", "action": "hijack-dns" }),
+        json!({ "ip_is_private": true, "outbound": DIRECT }),
+    ];
+    if !r.apps.is_empty() {
+        rules.push(json!({ "process_name": r.apps, "outbound": listed }));
+    }
+    if !r.domains.is_empty() {
+        rules.push(json!({ "domain_suffix": r.domains, "outbound": listed }));
+    }
+    if !r.ips.is_empty() {
+        rules.push(json!({ "ip_cidr": r.ips, "outbound": listed }));
+    }
+
+    let mut rule_sets = Vec::new();
+    if direct_ru(r) {
+        rules.push(json!({ "domain_suffix": RU_SUFFIXES, "outbound": DIRECT }));
+        rules.push(json!({ "rule_set": [RU_GEOSITE, RU_GEOIP], "outbound": DIRECT }));
+        rule_sets.push(remote_rule_set(RU_GEOSITE, "sing-geosite"));
+        rule_sets.push(remote_rule_set(RU_GEOIP, "sing-geoip"));
+    }
+
+    let mut route = json!({
+        "rules": rules,
+        "final": fallback,
+        "auto_detect_interface": true,
+        "default_domain_resolver": DNS_LOCAL,
+        "default_http_client": "via-proxy",
+    });
+    if !rule_sets.is_empty() {
+        route["rule_set"] = Value::Array(rule_sets);
+    }
+    if !r.apps.is_empty() {
+        route["find_process"] = json!(true);
+    }
+    route
+}
+
+fn dns(r: &RoutingSettings) -> Value {
+    let (listed, fallback) = match r.mode {
+        SplitMode::Bypass => (DNS_LOCAL, DNS_REMOTE),
+        SplitMode::Only => (DNS_REMOTE, DNS_LOCAL),
+    };
+    let mut rules = Vec::new();
+    if !r.domains.is_empty() {
+        rules.push(json!({ "domain_suffix": r.domains, "server": listed }));
+    }
+    if direct_ru(r) {
+        rules.push(json!({ "domain_suffix": RU_SUFFIXES, "server": DNS_LOCAL }));
+        rules.push(json!({ "rule_set": [RU_GEOSITE], "server": DNS_LOCAL }));
+    }
+    json!({
+        "servers": [
+            { "type": "https", "tag": DNS_REMOTE, "server": "1.1.1.1", "detour": PROXY },
+            { "type": "local", "tag": DNS_LOCAL },
+        ],
+        "rules": rules,
+        "final": fallback,
+        "strategy": "prefer_ipv4",
+    })
+}
+
+fn direct_ru(r: &RoutingSettings) -> bool {
+    r.direct_ru && r.mode == SplitMode::Bypass
+}
+
+fn remote_rule_set(tag: &str, repo: &str) -> Value {
+    json!({
+        "type": "remote",
+        "tag": tag,
+        "format": "binary",
+        "url": format!("https://raw.githubusercontent.com/SagerNet/{repo}/rule-set/{tag}.srs"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::parse_import;
+
+    const LINKS: &str = "\
+vless://3f6c1a4e-6f1e-4b35-9a9e-1c2d3e4f5a6b@203.0.113.7:443?flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&pbk=Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw&sid=6ba85179e30d4fc2#Reality
+vless://3f6c1a4e-6f1e-4b35-9a9e-1c2d3e4f5a6b@cdn.example.com:443?security=tls&type=ws&path=%2Fws%3Fed%3D2048&host=cdn.example.com&fp=firefox#WS
+wireguard://yAnz5TF%2BlXXJte14tji3zlMNq%2Bhd2rYUIgJBgB3fBmk%3D@162.159.192.1:2408?publickey=bmXOC%2BF1FxEMF9dyiK2H5%2F1SUtzH0JuVo51h2wPfgyo%3D&address=172.16.0.2&reserved=1,2,3#WARP
+";
+
+    fn profiles() -> Vec<Profile> {
+        let (p, errors) = parse_import(LINKS);
+        assert!(errors.is_empty(), "{errors:?}");
+        p
+    }
+
+    #[test]
+    fn single_reality_server() {
+        let all = profiles();
+        let cfg = build_config(
+            &[&all[0]],
+            &RoutingSettings::default(),
+            &BuildOptions::default(),
+        )
+        .unwrap();
+        let out = &cfg["outbounds"][0];
+        assert_eq!(out["tag"], PROXY);
+        assert_eq!(out["type"], "vless");
+        assert_eq!(out["flow"], "xtls-rprx-vision");
+        assert_eq!(out["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(out["tls"]["reality"]["short_id"], "6ba85179e30d4fc2");
+        assert_eq!(cfg["inbounds"][0]["type"], "tun");
+        assert_eq!(cfg["route"]["final"], PROXY);
+        assert!(cfg.get("endpoints").is_none());
+    }
+
+    #[test]
+    fn auto_mode_groups_all_servers() {
+        let all = profiles();
+        let refs: Vec<&Profile> = all.iter().collect();
+        let cfg =
+            build_config(&refs, &RoutingSettings::default(), &BuildOptions::default()).unwrap();
+        assert_eq!(cfg["outbounds"][0]["type"], "urltest");
+        assert_eq!(
+            cfg["outbounds"][0]["outbounds"],
+            json!(["server-0", "server-1", "server-2"])
+        );
+        let ws = &cfg["outbounds"][2]["transport"];
+        assert_eq!(ws["path"], "/ws");
+        assert_eq!(ws["max_early_data"], 2048);
+        let wg = &cfg["endpoints"][0];
+        assert_eq!(wg["tag"], "server-2");
+        assert_eq!(wg["peers"][0]["reserved"], json!([1, 2, 3]));
+        assert_eq!(
+            wg["private_key"],
+            "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
+        );
+    }
+
+    #[test]
+    fn only_mode_routes_list_through_proxy() {
+        let all = profiles();
+        let routing = RoutingSettings {
+            mode: SplitMode::Only,
+            domains: vec!["youtube.com".into()],
+            apps: vec!["telegram.exe".into()],
+            direct_ru: true, // в режиме Only не действует
+            ..Default::default()
+        };
+        let cfg = build_config(&[&all[0]], &routing, &BuildOptions::default()).unwrap();
+        let route = &cfg["route"];
+        assert_eq!(route["final"], DIRECT);
+        assert_eq!(route["find_process"], true);
+        assert!(route.get("rule_set").is_none());
+        let rules = route["rules"].as_array().unwrap();
+        assert!(rules.contains(&json!({ "process_name": ["telegram.exe"], "outbound": PROXY })));
+        assert!(rules.contains(&json!({ "domain_suffix": ["youtube.com"], "outbound": PROXY })));
+        assert_eq!(cfg["dns"]["final"], DNS_LOCAL);
+    }
+
+    #[test]
+    fn bypass_with_russian_sites_direct() {
+        let all = profiles();
+        let routing = RoutingSettings {
+            direct_ru: true,
+            ..Default::default()
+        };
+        let cfg = build_config(&[&all[0]], &routing, &BuildOptions::default()).unwrap();
+        assert_eq!(cfg["route"]["rule_set"].as_array().unwrap().len(), 2);
+        assert_eq!(cfg["dns"]["final"], DNS_REMOTE);
+    }
+
+    /// Прогоняет конфиги через настоящий `sing-box check`, если задан
+    /// `TUNLY_SINGBOX=/путь/к/sing-box`; иначе тест пропускается.
+    #[test]
+    fn real_sing_box_accepts_configs() {
+        let Some(bin) = std::env::var_os("TUNLY_SINGBOX") else {
+            eprintln!("TUNLY_SINGBOX не задан — пропуск");
+            return;
+        };
+        let all = profiles();
+        let refs: Vec<&Profile> = all.iter().collect();
+        let variants = [
+            (vec![refs[0]], RoutingSettings::default()),
+            (vec![refs[2]], RoutingSettings::default()),
+            (
+                refs.clone(),
+                RoutingSettings {
+                    domains: vec!["youtube.com".into()],
+                    ips: vec!["10.0.0.0/8".into()],
+                    apps: vec!["telegram.exe".into()],
+                    direct_ru: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                refs.clone(),
+                RoutingSettings {
+                    mode: SplitMode::Only,
+                    domains: vec!["youtube.com".into()],
+                    ..Default::default()
+                },
+            ),
+        ];
+        let dir = std::env::temp_dir().join(format!("tunly-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, (selection, routing)) in variants.iter().enumerate() {
+            let cfg = build_config(selection, routing, &BuildOptions::default()).unwrap();
+            let path = dir.join(format!("config-{i}.json"));
+            std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            let out = std::process::Command::new(&bin)
+                .args(["check", "-c"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "вариант {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn empty_selection_is_an_error() {
+        assert!(build_config(&[], &RoutingSettings::default(), &BuildOptions::default()).is_err());
+    }
+}
