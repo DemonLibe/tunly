@@ -70,13 +70,21 @@ jobs:
       - name: Сборка
         run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
+      # Складываем установщики в одну плоскую папку, чтобы в релизе не было
+      # вложенных каталогов nsis/ и msi/.
+      - name: Установщики
+        shell: bash
+        run: |
+          mkdir -p out
+          bundle="src-tauri/target/${{ matrix.target }}/release/bundle"
+          find "$bundle" -maxdepth 2 -type f \( -name '*.dmg' -o -name '*-setup.exe' -o -name '*.msi' \) -exec cp {} out/ \;
+          ls -la out
+          test -n "$(ls out)"
+
       - uses: actions/upload-artifact@v4
         with:
           name: tunly-${{ matrix.target }}
-          path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
-            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+          path: out/*
           if-no-files-found: error
 
   # Релиз публикуется, только если собрались обе платформы.
@@ -97,6 +105,11 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Файлы релиза
+        run: |
+          ls -laR dist
+          test -n "$(find dist -type f)"
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || steps.version.outputs.tag }}
@@ -104,6 +117,7 @@ jobs:
           name: Tunly ${{ github.ref_type == 'tag' && github.ref_name || steps.version.outputs.tag }}
           generate_release_notes: true
           files: dist/*
+          fail_on_unmatched_files: true
           body: |
             ## Установка
 
