@@ -336,3 +336,13 @@ textarea::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent)
 .logs .err { color: var(--danger); }
 .logs .warn { color: var(--warn); }
 .logs > .muted { text-align: center; padding: 48px 16px; }
+
+/* ---------- встроенные предупреждения ---------- */
+
+.alert { margin-top: 14px; padding: 12px 14px; border-radius: 14px; font-size: 13.5px; }
+.alert b { display: block; margin-bottom: 4px; font-size: 14px; }
+.alert p { margin: 0; color: var(--text); opacity: .85; }
+.alert .toolbar { margin: 12px 0 0; }
+.alert.warn { background: color-mix(in srgb, var(--warn) 14%, var(--surface-solid)); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); }
+.alert.warn b { color: var(--warn); }
+.alert.error { background: color-mix(in srgb, var(--danger) 12%, var(--surface-solid)); color: var(--danger); }

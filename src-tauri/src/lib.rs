@@ -69,18 +69,24 @@ async fn get_state(ctx: State<'_, AppCtx>) -> Result<StateView, String> {
 /// Принимает всё, что пользователь мог вставить: ссылку на подписку,
 /// одну или несколько ссылок `vless://` / `wireguard://`, base64 или конфиг WireGuard.
 #[tauri::command]
-async fn import_text(ctx: State<'_, AppCtx>, text: String) -> Result<ImportReport, String> {
+async fn import_text(
+    ctx: State<'_, AppCtx>,
+    text: String,
+    insecure: Option<bool>,
+) -> Result<ImportReport, String> {
     let text = text.trim();
     let is_subscription_url = (text.starts_with("https://") || text.starts_with("http://"))
         && !text.contains(char::is_whitespace);
 
     if is_subscription_url {
-        let fetched = net::fetch_subscription(text).await?;
+        let insecure = insecure.unwrap_or(false);
+        let fetched = net::fetch_subscription(text, insecure).await?;
         let (profiles, errors) = parse_import(&fetched.body);
         if profiles.is_empty() {
             return Err(no_servers_error(&errors));
         }
-        let added = ctx.update(|s| s.upsert_subscription(text, fetched.title, profiles))?;
+        let added =
+            ctx.update(|s| s.upsert_subscription(text, fetched.title, insecure, profiles))?;
         return Ok(ImportReport { added, errors });
     }
 
@@ -94,25 +100,32 @@ async fn import_text(ctx: State<'_, AppCtx>, text: String) -> Result<ImportRepor
 
 #[tauri::command]
 async fn refresh_subscriptions(ctx: State<'_, AppCtx>) -> Result<Vec<String>, String> {
-    let urls: Vec<String> = ctx
+    let subs: Vec<(String, bool)> = ctx
         .store
         .lock()
         .unwrap()
         .subscriptions
         .iter()
-        .map(|s| s.url.clone())
+        .map(|s| (s.url.clone(), s.insecure))
         .collect();
-    let results = futures::future::join_all(urls.iter().map(|u| net::fetch_subscription(u))).await;
+    let results = futures::future::join_all(
+        subs.iter()
+            .map(|(u, insecure)| net::fetch_subscription(u, *insecure)),
+    )
+    .await;
 
     let mut errors = Vec::new();
     ctx.update(|store| {
-        for (url, result) in urls.iter().zip(results) {
+        for ((url, insecure), result) in subs.iter().zip(results) {
             match result.map(|f| (f.title, parse_import(&f.body).0)) {
                 Ok((title, profiles)) if !profiles.is_empty() => {
-                    store.upsert_subscription(url, title, profiles);
+                    store.upsert_subscription(url, title, *insecure, profiles);
                 }
                 Ok(_) => errors.push(format!("{url}: нет поддерживаемых серверов")),
-                Err(e) => errors.push(format!("{url}: {e}")),
+                Err(e) => errors.push(format!(
+                    "{url}: {}",
+                    e.strip_prefix(net::UNTRUSTED_CERT).unwrap_or(&e)
+                )),
             }
         }
     })?;

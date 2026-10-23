@@ -25,6 +25,9 @@ pub struct Subscription {
     pub url: String,
     /// Время последнего обновления, секунды Unix.
     pub updated_at: u64,
+    /// Загружать без проверки TLS-сертификата (пользователь согласился).
+    #[serde(default)]
+    pub insecure: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -94,6 +97,7 @@ impl Store {
         &mut self,
         url: &str,
         title: Option<String>,
+        insecure: bool,
         mut profiles: Vec<Profile>,
     ) -> usize {
         let sub_id = match self.subscriptions.iter_mut().find(|s| s.url == url) {
@@ -102,6 +106,7 @@ impl Store {
                     sub.name = title;
                 }
                 sub.updated_at = now();
+                sub.insecure = insecure;
                 sub.id.clone()
             }
             None => {
@@ -110,6 +115,7 @@ impl Store {
                     name: title.unwrap_or_else(|| host_of(url)),
                     url: url.to_string(),
                     updated_at: now(),
+                    insecure,
                 };
                 let id = sub.id.clone();
                 self.subscriptions.push(sub);
@@ -185,7 +191,7 @@ mod tests {
     #[test]
     fn subscription_refresh_keeps_ids_and_selection() {
         let mut s = Store::default();
-        s.upsert_subscription("https://sub.example/x", None, vec![link(1), link(2)]);
+        s.upsert_subscription("https://sub.example/x", None, false, vec![link(1), link(2)]);
         assert_eq!(s.subscriptions[0].name, "sub.example");
         let kept_id = s.profiles[1].id.clone();
         s.selected = Selection::Profile(kept_id.clone());
@@ -193,6 +199,7 @@ mod tests {
         s.upsert_subscription(
             "https://sub.example/x",
             Some("Мой VPN".into()),
+            false,
             vec![link(2), link(3)],
         );
         assert_eq!(s.subscriptions.len(), 1);

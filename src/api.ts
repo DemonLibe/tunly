@@ -58,7 +58,7 @@ export interface ImportReport {
 
 export const api = {
   getState: () => invoke<AppState>("get_state"),
-  importText: (text: string) => invoke<ImportReport>("import_text", { text }),
+  importText: (text: string, insecure = false) => invoke<ImportReport>("import_text", { text, insecure }),
   refreshSubscriptions: () => invoke<string[]>("refresh_subscriptions"),
   deleteProfile: (id: string) => invoke<void>("delete_profile", { id }),
   deleteSubscription: (id: string) => invoke<void>("delete_subscription", { id }),
@@ -70,6 +70,9 @@ export const api = {
   disconnect: () => invoke<void>("disconnect"),
   getLogs: () => invoke<string[]>("get_logs"),
 };
+
+/** Префикс ошибки «сертификат сервера подписки не прошёл проверку» (см. net.rs). */
+export const UNTRUSTED_CERT = "untrusted-certificate:";
 
 /** Ошибки команд Tauri приходят строкой. */
 export function errorText(e: unknown): string {

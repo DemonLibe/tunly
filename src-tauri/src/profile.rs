@@ -189,6 +189,11 @@ fn parse_vless(link: &str) -> Result<Profile, String> {
             path: get("path").unwrap_or_else(|| "/".into()),
             host: get("host"),
         },
+        "xhttp" | "splithttp" => {
+            return Err("транспорт xhttp не поддерживается ядром sing-box — \
+                 в панели переключите подключение на TCP (Reality), WS или gRPC"
+                .into())
+        }
         other => return Err(format!("транспорт {other} не поддерживается")),
     };
 

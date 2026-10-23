@@ -17,6 +17,7 @@ const TABS = [
 ] as const;
 
 export type Notice = { kind: "error" | "info"; text: string } | null;
+/** Если действие вернуло `false`, сообщение об успехе не показывается. */
 export type Run = (action: () => Promise<unknown>, success?: string) => Promise<void>;
 
 export default function App() {
@@ -59,8 +60,8 @@ export default function App() {
       setBusy(true);
       setNotice(null);
       try {
-        await action();
-        if (success) show({ kind: "info", text: success });
+        const result = await action();
+        if (success && result !== false) show({ kind: "info", text: success });
       } catch (e) {
         show({ kind: "error", text: errorText(e) });
       } finally {

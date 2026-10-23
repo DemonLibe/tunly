@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api } from "../api";
+import { api, errorText, UNTRUSTED_CERT } from "../api";
 import type { Run } from "../App";
 import { decodeQr } from "../qr";
 import { QrIcon } from "../icons";
@@ -13,6 +13,8 @@ interface Props {
 export function Import({ busy, run, onDone }: Props) {
   const [text, setText] = useState("");
   const [qrError, setQrError] = useState<string | null>(null);
+  // Подписка по https с непроверяемым сертификатом (частый случай у 3x-ui на IP-адресе).
+  const [certHost, setCertHost] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -36,9 +38,17 @@ export function Import({ busy, run, onDone }: Props) {
     return () => window.removeEventListener("paste", onPaste);
   }, []);
 
-  const submit = () =>
+  const submit = (insecure = false) =>
     run(async () => {
-      const report = await api.importText(text);
+      let report;
+      try {
+        report = await api.importText(text, insecure);
+      } catch (e) {
+        if (!errorText(e).startsWith(UNTRUSTED_CERT)) throw e;
+        setCertHost(hostOf(text));
+        return false;
+      }
+      setCertHost(null);
       setText("");
       onDone();
       if (report.errors.length) {
@@ -92,7 +102,7 @@ export function Import({ busy, run, onDone }: Props) {
           <QrIcon size={18} />
           QR из картинки
         </button>
-        <button className="primary" onClick={submit} disabled={busy || !text.trim()}>
+        <button className="primary" onClick={() => submit()} disabled={busy || !text.trim()}>
           {busy ? "Добавляю…" : "Добавить"}
         </button>
       </div>
@@ -109,7 +119,31 @@ export function Import({ busy, run, onDone }: Props) {
           else file.text().then(setText);
         }}
       />
-      {qrError && <div className="notice error">{qrError}</div>}
+      {certHost && (
+        <div className="alert warn">
+          <b>Сертификат сервера подписки не подтверждён</b>
+          <p>
+            {certHost} использует самоподписанный сертификат или сертификат на другое имя — так часто бывает у панелей
+            3x-ui, открытых по IP-адресу. Загружайте без проверки, только если это ваш сервер или сервер, которому вы
+            доверяете: при перехвате соединения посторонний сможет подменить список серверов.
+          </p>
+          <div className="toolbar">
+            <button onClick={() => setCertHost(null)}>Отмена</button>
+            <button className="primary" onClick={() => submit(true)} disabled={busy}>
+              Всё равно загрузить
+            </button>
+          </div>
+        </div>
+      )}
+      {qrError && <div className="alert error">{qrError}</div>}
     </div>
   );
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url.trim()).host;
+  } catch {
+    return "Сервер";
+  }
 }
