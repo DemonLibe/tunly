@@ -26,6 +26,9 @@ pub struct RoutingSettings {
     pub apps: Vec<String>,
     /// Пускать российские сайты напрямую (действует в режиме `Bypass`).
     pub direct_ru: bool,
+    /// Группы списков iplist.opencck.org (`youtube`, `discord`, `messengers`…),
+    /// которые всегда идут через VPN — в любом режиме.
+    pub iplist_groups: Vec<String>,
 }
 
 impl RoutingSettings {
@@ -54,6 +57,23 @@ impl RoutingSettings {
                     .filter(|a| !a.is_empty())
                     .collect(),
             ),
+            iplist_groups: {
+                let mut groups: Vec<String> = self
+                    .iplist_groups
+                    .iter()
+                    .map(|g| g.trim().to_lowercase())
+                    .filter(|g| !g.is_empty())
+                    .collect();
+                if let Some(bad) = groups.iter().find(|g| {
+                    !g.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                }) {
+                    return Err(format!("«{bad}» — некорректное имя группы iplist"));
+                }
+                // Порядок не важен, а от него зависит тег rule-set'а в кэше.
+                groups.sort();
+                dedup(groups)
+            },
             ..self
         })
     }
@@ -124,6 +144,23 @@ mod tests {
         );
         assert_eq!(r.ips, vec!["10.0.0.0/8", "1.1.1.1/32", "2001:db8::1/128"]);
         assert_eq!(r.apps, vec!["Telegram.exe"]);
+        assert!(r.iplist_groups.is_empty());
+    }
+
+    #[test]
+    fn iplist_groups_are_sorted_and_checked() {
+        let r = RoutingSettings {
+            iplist_groups: vec!["YouTube".into(), " discord ".into(), "youtube".into()],
+            ..Default::default()
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(r.iplist_groups, vec!["discord", "youtube"]);
+        let bad = RoutingSettings {
+            iplist_groups: vec!["you&tube".into()],
+            ..Default::default()
+        };
+        assert!(bad.normalized().is_err());
     }
 
     #[test]

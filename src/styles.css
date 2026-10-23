@@ -346,3 +346,15 @@ textarea::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent)
 .alert.warn { background: color-mix(in srgb, var(--warn) 14%, var(--surface-solid)); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); }
 .alert.warn b { color: var(--warn); }
 .alert.error { background: color-mix(in srgb, var(--danger) 12%, var(--surface-solid)); color: var(--danger); }
+
+/* ---------- списки iplist ---------- */
+
+.iplist { margin-top: 14px; padding: 14px; }
+.iplist .label { margin-bottom: 2px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+.chip-toggle {
+  padding: 6px 11px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
+}
+.chip-toggle.on { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.iplist button.link { color: var(--accent); font-size: 13px; text-align: left; }

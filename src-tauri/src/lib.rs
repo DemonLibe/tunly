@@ -187,6 +187,9 @@ async fn ping_all(ctx: State<'_, AppCtx>) -> Result<HashMap<String, Option<u32>>
 
 #[tauri::command]
 async fn connect(app: AppHandle, ctx: State<'_, AppCtx>) -> Result<(), String> {
+    let groups = ctx.store.lock().unwrap().routing.iplist_groups.clone();
+    net::prefetch_iplist(&singbox::iplist_files(&groups), &ctx.workdir).await?;
+
     let config = {
         let store = ctx.store.lock().unwrap();
         let opts = BuildOptions {

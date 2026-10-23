@@ -12,6 +12,9 @@ const DIRECT: &str = "direct";
 const DNS_REMOTE: &str = "dns-remote";
 const DNS_LOCAL: &str = "dns-local";
 
+const IPLIST_URL: &str = "https://iplist.opencck.org/";
+const DIRECT_HTTP: &str = "direct-http";
+
 const RU_SUFFIXES: [&str; 3] = ["ru", "su", "xn--p1ai"];
 const RU_GEOSITE: &str = "geosite-category-ru";
 const RU_GEOIP: &str = "geoip-ru";
@@ -95,7 +98,11 @@ pub fn build_config(
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": route(routing),
-        "http_clients": [{ "tag": "via-proxy", "detour": PROXY }],
+        "http_clients": [
+            { "tag": "via-proxy", "detour": PROXY },
+            // Без detour — прямое соединение; `"detour": "direct"` sing-box отвергает.
+            { "tag": DIRECT_HTTP },
+        ],
         "experimental": { "cache_file": { "enabled": true } },
     });
     if !endpoints.is_empty() {
@@ -296,6 +303,14 @@ fn route(r: &RoutingSettings) -> Value {
     }
 
     let mut rule_sets = Vec::new();
+    // Заблокированные ресурсы — через VPN в любом режиме. Правило стоит до
+    // «российских сайтов напрямую»: среди заблокированных есть домены в .ru.
+    // Явные списки пользователя выше по приоритету.
+    if let Some(iplist) = iplist_rule_sets(&r.iplist_groups) {
+        rules
+            .push(json!({ "rule_set": [&iplist.domains_tag, &iplist.ips_tag], "outbound": PROXY }));
+        rule_sets.extend(iplist.rule_sets);
+    }
     if direct_ru(r) {
         rules.push(json!({ "domain_suffix": RU_SUFFIXES, "outbound": DIRECT }));
         rules.push(json!({ "rule_set": [RU_GEOSITE, RU_GEOIP], "outbound": DIRECT }));
@@ -328,6 +343,11 @@ fn dns(r: &RoutingSettings) -> Value {
     if !r.domains.is_empty() {
         rules.push(json!({ "domain_suffix": r.domains, "server": listed }));
     }
+    // Провайдеры подменяют DNS-ответы для заблокированных доменов — такие
+    // домены резолвим через VPN.
+    if let Some(iplist) = iplist_rule_sets(&r.iplist_groups) {
+        rules.push(json!({ "rule_set": [iplist.domains_tag], "server": DNS_REMOTE }));
+    }
     if direct_ru(r) {
         rules.push(json!({ "domain_suffix": RU_SUFFIXES, "server": DNS_LOCAL }));
         rules.push(json!({ "rule_set": [RU_GEOSITE], "server": DNS_LOCAL }));
@@ -345,6 +365,76 @@ fn dns(r: &RoutingSettings) -> Value {
 
 fn direct_ru(r: &RoutingSettings) -> bool {
     r.direct_ru && r.mode == SplitMode::Bypass
+}
+
+struct IplistRuleSets {
+    domains_tag: String,
+    ips_tag: String,
+    rule_sets: Vec<Value>,
+}
+
+/// Один список iplist.opencck.org: откуда качать и куда приложение заранее
+/// кладёт копию (относительно рабочего каталога sing-box).
+pub struct IplistFile {
+    pub tag: String,
+    pub url: String,
+    pub file: String,
+    pub binary: bool,
+}
+
+/// Домены и IPv4-подсети выбранных групп — одной ссылкой на каждый вид.
+/// В имени — набор групп, чтобы смена групп не подхватила старый список.
+pub fn iplist_files(groups: &[String]) -> Vec<IplistFile> {
+    if groups.is_empty() {
+        return vec![];
+    }
+    let suffix = groups.join("_");
+    let query: String = groups.iter().map(|g| format!("&group={g}")).collect();
+    vec![
+        IplistFile {
+            tag: format!("iplist-domains-{suffix}"),
+            url: format!("{IPLIST_URL}?format=singbox&data=domains{query}"),
+            file: format!("iplist-domains-{suffix}.json"),
+            binary: false,
+        },
+        IplistFile {
+            tag: format!("iplist-ip-{suffix}"),
+            url: format!("{IPLIST_URL}?format=srs&data=cidr4{query}"),
+            file: format!("iplist-ip-{suffix}.srs"),
+            binary: true,
+        },
+    ]
+}
+
+/// Списки заблокированных ресурсов с iplist.opencck.org как remote rule-set.
+/// Если sing-box не сможет скачать список при старте, подключение упадёт,
+/// поэтому приложение качает их заранее (`initial_path`), а sing-box дальше
+/// обновляет сам раз в сутки — напрямую: сервис российский и доступен без VPN.
+fn iplist_rule_sets(groups: &[String]) -> Option<IplistRuleSets> {
+    let files = iplist_files(groups);
+    let [domains, ips] = files.as_slice() else {
+        return None;
+    };
+    let rule_sets = files
+        .iter()
+        .map(|f| {
+            json!({
+                "type": "remote",
+                "tag": f.tag,
+                "format": if f.binary { "binary" } else { "source" },
+                "url": f.url,
+                "initial_path": f.file,
+                "http_client": DIRECT_HTTP,
+                "update_interval": "1d",
+            })
+        })
+        .collect();
+    let (domains_tag, ips_tag) = (domains.tag.clone(), ips.tag.clone());
+    Some(IplistRuleSets {
+        domains_tag,
+        ips_tag,
+        rule_sets,
+    })
 }
 
 fn remote_rule_set(tag: &str, repo: &str) -> Value {
@@ -477,6 +567,7 @@ wireguard://yAnz5TF%2BlXXJte14tji3zlMNq%2Bhd2rYUIgJBgB3fBmk%3D@162.159.192.1:240
                 RoutingSettings {
                     mode: SplitMode::Only,
                     domains: vec!["youtube.com".into()],
+                    iplist_groups: vec!["discord".into(), "messengers".into()],
                     ..Default::default()
                 },
             ),
@@ -504,6 +595,39 @@ wireguard://yAnz5TF%2BlXXJte14tji3zlMNq%2Bhd2rYUIgJBgB3fBmk%3D@162.159.192.1:240
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn iplist_groups_always_go_through_vpn() {
+        let all = profiles();
+        let routing = RoutingSettings {
+            mode: SplitMode::Bypass,
+            direct_ru: true,
+            iplist_groups: vec!["discord".into(), "youtube".into()],
+            ..Default::default()
+        };
+        let cfg = build_config(&[&all[0]], &routing, &BuildOptions::default()).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let iplist = rules
+            .iter()
+            .position(|r| r["rule_set"][0] == "iplist-domains-discord_youtube")
+            .expect("правило iplist");
+        let ru = rules
+            .iter()
+            .position(|r| r["domain_suffix"] == json!(RU_SUFFIXES))
+            .unwrap();
+        assert!(
+            iplist < ru,
+            "iplist должен быть раньше «российских напрямую»"
+        );
+        assert_eq!(rules[iplist]["outbound"], PROXY);
+        let sets = cfg["route"]["rule_set"].as_array().unwrap();
+        assert_eq!(
+            sets[0]["url"],
+            "https://iplist.opencck.org/?format=singbox&data=domains&group=discord&group=youtube"
+        );
+        assert_eq!(sets[1]["format"], "binary");
+        assert_eq!(cfg["dns"]["rules"][0]["server"], DNS_REMOTE);
     }
 
     #[test]

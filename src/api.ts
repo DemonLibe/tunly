@@ -38,6 +38,7 @@ export interface RoutingSettings {
   ips: string[];
   apps: string[];
   directRu: boolean;
+  iplistGroups: string[];
 }
 
 export type Selection = { kind: "auto" } | { kind: "profile"; id: string };

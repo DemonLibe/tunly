@@ -1,8 +1,10 @@
-//! Загрузка подписок.
+//! Загрузка подписок и списков iplist.opencck.org.
 
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use crate::profile::decode_base64;
+use crate::singbox::IplistFile;
 
 pub struct FetchedSubscription {
     pub title: Option<String>,
@@ -81,4 +83,65 @@ fn is_certificate_error(detail: &str) -> bool {
     ]
     .iter()
     .any(|k| d.contains(k))
+}
+
+/// Заранее скачивает списки iplist.opencck.org в `dir`, чтобы sing-box стартовал
+/// с ними (`initial_path`), даже если сам скачать не сможет. Свежие (моложе
+/// суток) не перекачиваются; при сбое загрузки годится и старая копия.
+pub async fn prefetch_iplist(files: &[IplistFile], dir: &Path) -> Result<(), String> {
+    const FRESH: Duration = Duration::from_secs(24 * 60 * 60);
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("Tunly/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    for f in files {
+        let path = dir.join(&f.file);
+        let age = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok());
+        if age.is_some_and(|a| a < FRESH) {
+            continue;
+        }
+        match download_list(&client, f).await {
+            Ok(bytes) => {
+                let tmp = path.with_extension("tmp");
+                std::fs::write(&tmp, &bytes)
+                    .and_then(|_| std::fs::rename(&tmp, &path))
+                    .map_err(|e| format!("Не удалось сохранить список iplist: {e}"))?;
+            }
+            Err(_) if age.is_some() => {} // старая копия лучше, чем никакой
+            Err(e) => {
+                return Err(format!(
+                "Не удалось скачать списки заблокированных ресурсов с iplist.opencck.org: {e}\n\n\
+                     Проверьте интернет или отключите группы на вкладке «Маршруты»."
+            ))
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn download_list(client: &reqwest::Client, f: &IplistFile) -> Result<Vec<u8>, String> {
+    let resp = client
+        .get(&f.url)
+        .send()
+        .await
+        .map_err(|e| error_chain(&e))?;
+    if !resp.status().is_success() {
+        return Err(format!("сервер ответил {}", resp.status()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| error_chain(&e))?.to_vec();
+    // Защита от HTML-страницы ошибки вместо списка.
+    let valid = if f.binary {
+        bytes.starts_with(b"SRS")
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v.get("rules").is_some())
+    };
+    if !valid {
+        return Err("сервис вернул не список rule-set".into());
+    }
+    Ok(bytes)
 }
