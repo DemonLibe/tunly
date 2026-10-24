@@ -43,14 +43,20 @@ export default function App() {
 
   useEffect(() => {
     refresh().catch((e) => show({ kind: "error", text: errorText(e) }));
-    const unlisten = listen<boolean>("core-state", (e) => {
-      if (!e.payload) {
-        show({ kind: "error", text: "Соединение прервано: sing-box завершился. Подробности — в журнале." });
-        refresh();
-      }
-    });
+    const unlisteners = [
+      // Состояние меняется и из трея, и при автопереподключении.
+      listen<boolean>("core-state", () => refresh()),
+      listen("state-changed", () => refresh()),
+      listen<number>("core-reconnecting", (e) =>
+        show({ kind: "info", text: `Соединение прервалось — переподключаюсь (попытка ${e.payload} из 3)…` }),
+      ),
+      listen("core-failed", () =>
+        show({ kind: "error", text: "Не удалось восстановить соединение. Подробности — в журнале." }),
+      ),
+      listen<string>("notice", (e) => show({ kind: "error", text: e.payload })),
+    ];
     return () => {
-      unlisten.then((f) => f());
+      unlisteners.forEach((u) => u.then((f) => f()));
     };
   }, [refresh, show]);
 

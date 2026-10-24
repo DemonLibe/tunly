@@ -1,5 +1,5 @@
 import { CSSProperties, useEffect, useState } from "react";
-import { api, AppState, describeServer, errorText, Profile, Selection } from "../api";
+import { api, AppState, describeServer, errorText, formatBytes, Profile, Selection, Stats } from "../api";
 import type { Run } from "../App";
 import { badgeHue, countryOf } from "../country";
 import { BoltIcon, GaugeIcon, GlobeIcon, PowerIcon, RefreshIcon, TrashIcon } from "../icons";
@@ -43,6 +43,8 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
     if (state.profiles.length > 0 && pingCache.key !== profilesKey) measure();
   }, [profilesKey]);
 
+  const traffic = useTraffic(state.connected);
+
   const choose = (selection: Selection) =>
     run(async () => {
       await api.select(selection);
@@ -63,7 +65,8 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
         </div>
         <h2>Добавьте первый сервер</h2>
         <p className="muted">
-          Вставьте ссылку vless:// или wireguard://, ссылку на подписку или отсканируйте QR-код.
+          Вставьте ссылку (VLESS, Trojan, VMess, Shadowsocks, Hysteria2, TUIC, WireGuard), подписку или
+          отсканируйте QR-код.
         </p>
         <button className="primary big" onClick={goImport}>
           Добавить сервер
@@ -107,6 +110,12 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
         <div className="status-sub">
           {state.connected && connectedSince ? <Timer since={connectedSince} /> : "Нажмите, чтобы подключиться"}
         </div>
+        {state.connected && traffic && (
+          <div className="traffic" title={`Всего: ↓ ${formatBytes(traffic.download)} · ↑ ${formatBytes(traffic.upload)}`}>
+            <span>↓ {formatBytes(traffic.downSpeed)}/с</span>
+            <span>↑ {formatBytes(traffic.upSpeed)}/с</span>
+          </div>
+        )}
         {state.proxyOnly && state.connected && (
           <div className="chip">Системный прокси · 127.0.0.1:2080</div>
         )}
@@ -128,7 +137,7 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
             </span>
             <div className="grow">
               <div className="caption">Сервер</div>
-              <div className="title">Авто — самый быстрый</div>
+              <div className="title">{autoTitle(state, traffic?.current)}</div>
             </div>
           </>
         )}
@@ -278,4 +287,46 @@ function Ping({ value, pending }: { value: number | null | undefined; pending: b
       {value} мс
     </span>
   );
+}
+
+interface Traffic extends Stats {
+  downSpeed: number;
+  upSpeed: number;
+}
+
+/** Раз в секунду спрашивает у ядра счётчики трафика и считает скорость. */
+function useTraffic(connected: boolean): Traffic | null {
+  const [traffic, setTraffic] = useState<Traffic | null>(null);
+  useEffect(() => {
+    if (!connected) {
+      setTraffic(null);
+      return;
+    }
+    let prev: { at: number; s: Stats } | null = null;
+    let stopped = false;
+    const tick = async () => {
+      const s = await api.stats().catch(() => null);
+      if (stopped || !s) return;
+      const at = Date.now();
+      const dt = prev ? (at - prev.at) / 1000 : 0;
+      setTraffic({
+        ...s,
+        downSpeed: prev && dt > 0 ? Math.max(0, (s.download - prev.s.download) / dt) : 0,
+        upSpeed: prev && dt > 0 ? Math.max(0, (s.upload - prev.s.upload) / dt) : 0,
+      });
+      prev = { at, s };
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [connected]);
+  return traffic;
+}
+
+function autoTitle(state: AppState, current: string | null | undefined): string {
+  const server = current && state.profiles.find((p) => p.id === current);
+  return server ? `Авто → ${countryOf(server.name).label}` : "Авто — самый быстрый";
 }

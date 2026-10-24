@@ -358,3 +358,11 @@ textarea::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent)
 }
 .chip-toggle.on { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .iplist button.link { color: var(--accent); font-size: 13px; text-align: left; }
+
+/* ---------- трафик ---------- */
+
+.traffic {
+  display: flex; gap: 14px; margin-top: 8px; font-size: 13px; font-weight: 600;
+  font-variant-numeric: tabular-nums; color: var(--muted);
+}
+.traffic span:first-child { color: var(--on); }

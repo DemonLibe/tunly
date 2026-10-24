@@ -6,15 +6,19 @@ export type Transport =
   | { type: "grpc"; serviceName: string }
   | { type: "httpupgrade"; path: string; host?: string };
 
+type Security = "none" | "tls" | "reality";
+
 export type Server =
-  | {
-      protocol: "vless";
-      host: string;
-      port: number;
-      security: "none" | "tls" | "reality";
-      transport: Transport;
-    }
-  | { protocol: "wireguard"; host: string; port: number };
+  | { protocol: "vless"; host: string; port: number; security: Security; transport: Transport }
+  | { protocol: "trojan" | "vmess"; host: string; port: number; tls: { security: Security }; transport: Transport }
+  | { protocol: "wireguard" | "shadowsocks" | "hysteria2" | "tuic"; host: string; port: number };
+
+export interface Stats {
+  upload: number;
+  download: number;
+  /** id профиля, через который сейчас идёт трафик. */
+  current: string | null;
+}
 
 export interface Profile {
   id: string;
@@ -70,6 +74,7 @@ export const api = {
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
   getLogs: () => invoke<string[]>("get_logs"),
+  stats: () => invoke<Stats | null>("stats"),
 };
 
 /** Префикс ошибки «сертификат сервера подписки не прошёл проверку» (см. net.rs). */
@@ -80,9 +85,32 @@ export function errorText(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
 }
 
+const PROTOCOL_NAMES: Record<Server["protocol"], string> = {
+  vless: "VLESS",
+  trojan: "Trojan",
+  vmess: "VMess",
+  wireguard: "WireGuard",
+  shadowsocks: "Shadowsocks",
+  hysteria2: "Hysteria2",
+  tuic: "TUIC",
+};
+
 export function describeServer(s: Server): string {
-  if (s.protocol === "wireguard") return "WireGuard";
-  const security = s.security === "reality" ? "Reality" : s.security === "tls" ? "TLS" : "";
+  const name = PROTOCOL_NAMES[s.protocol];
+  if (!("transport" in s)) return name;
+  const sec = s.protocol === "vless" ? s.security : s.tls.security;
+  const security = sec === "reality" ? "Reality" : sec === "tls" ? "TLS" : "";
   const transport = s.transport.type === "tcp" ? "" : s.transport.type.toUpperCase();
-  return ["VLESS", security, transport].filter(Boolean).join(" · ");
+  return [name, security, transport].filter(Boolean).join(" · ");
+}
+
+/** 1536 → «1,5 КБ». */
+export function formatBytes(n: number): string {
+  const units = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${n.toLocaleString("ru-RU", { maximumFractionDigits: n < 10 && i > 0 ? 1 : 0 })} ${units[i]}`;
 }

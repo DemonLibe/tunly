@@ -80,7 +80,9 @@ export function Import({ busy, run, onDone }: Props) {
         id="import-text"
         value={text}
         onChange={(e) => setText(e.target.value)}
-        placeholder={"vless://…\nwireguard://…\nhttps://panel.example.com/sub/…\n\nили содержимое .conf-файла"}
+        placeholder={
+          "vless:// trojan:// vmess:// ss://\nhysteria2:// tuic:// wireguard://\nhttps://panel.example.com/sub/…\n\nили содержимое .conf-файла"
+        }
         rows={8}
         spellCheck={false}
         autoFocus

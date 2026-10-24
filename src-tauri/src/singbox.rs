@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::profile::{Profile, Security, Server, Transport, Vless, WireGuard};
+use crate::profile::{Profile, Security, Server, Tls, Transport, WireGuard};
 use crate::routing::{RoutingSettings, SplitMode};
 
 /// Тег исходящего соединения, через которое идёт «VPN-трафик»: либо сам
@@ -22,8 +22,10 @@ const RU_GEOIP: &str = "geoip-ru";
 pub struct BuildOptions {
     /// Перехватывать весь трафик системы через TUN (нужны права администратора).
     pub tun: bool,
-    /// Локальный HTTP/SOCKS-прокси на 127.0.0.1.
+    /// Порт локального HTTP/SOCKS-прокси на 127.0.0.1 — только в режиме без TUN.
     pub mixed_port: u16,
+    /// Clash API для статистики: адрес и секрет (случайные на каждое подключение).
+    pub controller: Option<(String, String)>,
 }
 
 impl Default for BuildOptions {
@@ -31,6 +33,7 @@ impl Default for BuildOptions {
         Self {
             tun: true,
             mixed_port: 2080,
+            controller: None,
         }
     }
 }
@@ -64,33 +67,35 @@ pub fn build_config(
     }
     outbounds.push(json!({ "type": "direct", "tag": DIRECT }));
 
-    let mut inbounds = vec![json!({
-        "type": "mixed",
-        "tag": "mixed-in",
-        "listen": "127.0.0.1",
-        "listen_port": opts.mixed_port,
-    })];
-    // Без TUN трафик системы направляем через системный прокси. sing-box умеет
-    // ставить его сам; на Linux это зависит от окружения рабочего стола, и там
-    // прокси настраивается в программах вручную.
-    if !opts.tun && cfg!(any(windows, target_os = "macos")) {
-        inbounds[0]["set_system_proxy"] = json!(true);
-    }
-    if opts.tun {
-        inbounds.insert(
-            0,
-            json!({
-                "type": "tun",
-                "tag": "tun-in",
-                "interface_name": "tunly0",
-                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-                "mtu": 9000,
-                "auto_route": true,
-                "strict_route": true,
-                "stack": "mixed",
-            }),
-        );
-    }
+    // Локальный прокси без пароля — известная утечка мобильных клиентов
+    // (v2rayNG, Hiddify, Happ и др.): через него любое приложение узнаёт IP
+    // сервера и сам факт VPN. В режиме TUN он не нужен, поэтому его нет.
+    let inbounds = if opts.tun {
+        vec![json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "tunly0",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "mtu": 9000,
+            "auto_route": true,
+            "strict_route": true,
+            "stack": "mixed",
+        })]
+    } else {
+        let mut mixed = json!({
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": opts.mixed_port,
+        });
+        // Без TUN трафик системы направляем через системный прокси. sing-box
+        // умеет ставить его сам; на Linux это зависит от окружения рабочего
+        // стола, и там прокси настраивается в программах вручную.
+        if cfg!(any(windows, target_os = "macos")) {
+            mixed["set_system_proxy"] = json!(true);
+        }
+        vec![mixed]
+    };
 
     let mut config = json!({
         "log": { "level": "info", "timestamp": true },
@@ -107,6 +112,10 @@ pub fn build_config(
     });
     if !endpoints.is_empty() {
         config["endpoints"] = Value::Array(endpoints);
+    }
+    if let Some((addr, secret)) = &opts.controller {
+        config["experimental"]["clash_api"] =
+            json!({ "external_controller": addr, "secret": secret });
     }
     Ok(config)
 }
@@ -149,56 +158,138 @@ pub fn build_probe_config(profiles: &[&Profile], controller: &str, secret: &str)
 }
 
 fn push_server(server: &Server, tag: &str, outbounds: &mut Vec<Value>, endpoints: &mut Vec<Value>) {
-    match server {
-        Server::Vless(v) => outbounds.push(vless_outbound(v, tag)),
+    let out = match server {
         // С 1.11 WireGuard — это endpoint, а не outbound.
-        Server::Wireguard(w) => endpoints.push(wireguard_endpoint(w, tag)),
+        Server::Wireguard(w) => return endpoints.push(wireguard_endpoint(w, tag)),
+        Server::Vless(v) => {
+            let mut out = json!({
+                "type": "vless",
+                "uuid": v.uuid,
+                "packet_encoding": "xudp",
+            });
+            if let Some(flow) = v.flow.as_deref().filter(|f| !f.is_empty()) {
+                out["flow"] = json!(flow);
+            }
+            with_tls_and_transport(out, &v.host, &v.tls(), &v.transport)
+        }
+        Server::Trojan(t) => with_tls_and_transport(
+            json!({ "type": "trojan", "password": t.password }),
+            &t.host,
+            &t.tls,
+            &t.transport,
+        ),
+        Server::Vmess(v) => with_tls_and_transport(
+            json!({
+                "type": "vmess",
+                "uuid": v.uuid,
+                "security": v.cipher,
+                "alter_id": v.alter_id,
+                "packet_encoding": "xudp",
+            }),
+            &v.host,
+            &v.tls,
+            &v.transport,
+        ),
+        Server::Shadowsocks(ss) => json!({
+            "type": "shadowsocks",
+            "method": ss.method,
+            "password": ss.password,
+        }),
+        Server::Hysteria2(h) => {
+            let mut out = json!({
+                "type": "hysteria2",
+                "password": h.password,
+                "tls": quic_tls(&h.host, h.sni.as_deref(), h.insecure, &[]),
+            });
+            if !h.ports.is_empty() {
+                out["server_ports"] = json!(h.ports);
+            }
+            if let Some(obfs) = &h.obfs_password {
+                out["obfs"] = json!({ "type": "salamander", "password": obfs });
+            }
+            out
+        }
+        Server::Tuic(t) => {
+            let mut out = json!({
+                "type": "tuic",
+                "uuid": t.uuid,
+                "password": t.password,
+                "tls": quic_tls(&t.host, t.sni.as_deref(), t.insecure, &t.alpn),
+            });
+            if let Some(cc) = &t.congestion_control {
+                out["congestion_control"] = json!(cc);
+            }
+            if let Some(mode) = &t.udp_relay_mode {
+                out["udp_relay_mode"] = json!(mode);
+            }
+            out
+        }
+    };
+    let (host, port) = server_address(server);
+    let mut out = out;
+    out["tag"] = json!(tag);
+    out["server"] = json!(host);
+    out["server_port"] = json!(port);
+    outbounds.push(out);
+}
+
+fn server_address(server: &Server) -> (&str, u16) {
+    match server {
+        Server::Vless(v) => (&v.host, v.port),
+        Server::Wireguard(w) => (&w.host, w.port),
+        Server::Trojan(t) => (&t.host, t.port),
+        Server::Vmess(v) => (&v.host, v.port),
+        Server::Shadowsocks(s) => (&s.host, s.port),
+        Server::Hysteria2(h) => (&h.host, h.port),
+        Server::Tuic(t) => (&t.host, t.port),
     }
 }
 
-fn vless_outbound(v: &Vless, tag: &str) -> Value {
-    let mut out = json!({
-        "type": "vless",
-        "tag": tag,
-        "server": v.host,
-        "server_port": v.port,
-        "uuid": v.uuid,
-        "packet_encoding": "xudp",
+/// TLS для QUIC-протоколов (Hysteria2, TUIC): включён всегда, ALPN по умолчанию h3.
+fn quic_tls(host: &str, sni: Option<&str>, insecure: bool, alpn: &[String]) -> Value {
+    let mut tls = json!({
+        "enabled": true,
+        "server_name": sni.unwrap_or(host),
+        "alpn": if alpn.is_empty() { vec!["h3".to_string()] } else { alpn.to_vec() },
     });
-    if let Some(flow) = v.flow.as_deref().filter(|f| !f.is_empty()) {
-        out["flow"] = json!(flow);
+    if insecure {
+        tls["insecure"] = json!(true);
     }
+    tls
+}
 
-    if v.security != Security::None {
-        let mut tls = json!({
+/// Добавляет к outbound'у TCP-протокола блоки `tls` и `transport`.
+fn with_tls_and_transport(mut out: Value, host: &str, tls: &Tls, transport: &Transport) -> Value {
+    if tls.security != Security::None {
+        let mut t = json!({
             "enabled": true,
-            "server_name": v.sni.as_deref().unwrap_or(&v.host),
+            "server_name": tls.sni.as_deref().unwrap_or(host),
         });
-        if v.insecure {
-            tls["insecure"] = json!(true);
+        if tls.insecure {
+            t["insecure"] = json!(true);
         }
-        if !v.alpn.is_empty() {
-            tls["alpn"] = json!(v.alpn);
+        if !tls.alpn.is_empty() {
+            t["alpn"] = json!(tls.alpn);
         }
         // Reality работает только поверх uTLS.
-        let fingerprint = v
+        let fingerprint = tls
             .fingerprint
             .clone()
-            .or_else(|| (v.security == Security::Reality).then(|| "chrome".into()));
+            .or_else(|| (tls.security == Security::Reality).then(|| "chrome".into()));
         if let Some(fp) = fingerprint {
-            tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
+            t["utls"] = json!({ "enabled": true, "fingerprint": fp });
         }
-        if v.security == Security::Reality {
-            tls["reality"] = json!({
+        if tls.security == Security::Reality {
+            t["reality"] = json!({
                 "enabled": true,
-                "public_key": v.public_key,
-                "short_id": v.short_id.as_deref().unwrap_or(""),
+                "public_key": tls.public_key,
+                "short_id": tls.short_id.as_deref().unwrap_or(""),
             });
         }
-        out["tls"] = tls;
+        out["tls"] = t;
     }
 
-    match &v.transport {
+    match transport {
         Transport::Tcp => {}
         Transport::Ws { path, host } => {
             let (path, early_data) = split_early_data(path);
@@ -219,6 +310,13 @@ fn vless_outbound(v: &Vless, tag: &str) -> Value {
             let mut t = json!({ "type": "httpupgrade", "path": path });
             if let Some(host) = host {
                 t["host"] = json!(host);
+            }
+            out["transport"] = t;
+        }
+        Transport::Http { path, host } => {
+            let mut t = json!({ "type": "http", "path": path });
+            if let Some(host) = host {
+                t["host"] = json!([host]);
             }
             out["transport"] = t;
         }
@@ -457,6 +555,15 @@ vless://3f6c1a4e-6f1e-4b35-9a9e-1c2d3e4f5a6b@cdn.example.com:443?security=tls&ty
 wireguard://yAnz5TF%2BlXXJte14tji3zlMNq%2Bhd2rYUIgJBgB3fBmk%3D@162.159.192.1:2408?publickey=bmXOC%2BF1FxEMF9dyiK2H5%2F1SUtzH0JuVo51h2wPfgyo%3D&address=172.16.0.2&reserved=1,2,3#WARP
 ";
 
+    /// Остальные протоколы — для проверки настоящим sing-box.
+    const MORE_LINKS: &str = "\
+trojan://pw@t.example:443?sni=t.example&type=ws&path=%2Fws#Trojan
+vmess://ewogICJ2IjogIjIiLCAicHMiOiAidm0iLCAiYWRkIjogInYuZXhhbXBsZSIsICJwb3J0IjogIjQ0MyIsICJpZCI6ICIzZjZjMWE0ZS02ZjFlLTRiMzUtOWE5ZS0xYzJkM2U0ZjVhNmIiLCAiYWlkIjogIjAiLCAic2N5IjogImF1dG8iLCAibmV0IjogImgyIiwgInBhdGgiOiAiL2gyIiwgImhvc3QiOiAidi5leGFtcGxlIiwgInRscyI6ICJ0bHMiCn0=
+ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpzZWNyZXQ@s.example:8388#SS
+hy2://pw@h.example:443,20000-30000/?sni=h.example&obfs=salamander&obfs-password=ob#HY2
+tuic://3f6c1a4e-6f1e-4b35-9a9e-1c2d3e4f5a6b:pw@u.example:443?congestion_control=bbr&udp_relay_mode=native#TUIC
+";
+
     fn profiles() -> Vec<Profile> {
         let (p, errors) = parse_import(LINKS);
         assert!(errors.is_empty(), "{errors:?}");
@@ -479,6 +586,12 @@ wireguard://yAnz5TF%2BlXXJte14tji3zlMNq%2Bhd2rYUIgJBgB3fBmk%3D@162.159.192.1:240
         assert_eq!(out["tls"]["utls"]["fingerprint"], "chrome");
         assert_eq!(out["tls"]["reality"]["short_id"], "6ba85179e30d4fc2");
         assert_eq!(cfg["inbounds"][0]["type"], "tun");
+        assert_eq!(
+            cfg["inbounds"].as_array().unwrap().len(),
+            1,
+            "в TUN нет локального прокси"
+        );
+        assert!(cfg["experimental"].get("clash_api").is_none());
         assert_eq!(cfg["route"]["final"], PROXY);
         assert!(cfg.get("endpoints").is_none());
     }
@@ -574,6 +687,9 @@ wireguard://yAnz5TF%2BlXXJte14tji3zlMNq%2Bhd2rYUIgJBgB3fBmk%3D@162.159.192.1:240
         ];
         let dir = std::env::temp_dir().join(format!("tunly-check-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let (more, errors) = parse_import(MORE_LINKS);
+        assert!(errors.is_empty(), "{errors:?}");
+        let every: Vec<&Profile> = all.iter().chain(more.iter()).collect();
         let mut configs: Vec<Value> = variants
             .iter()
             .map(|(selection, routing)| {
@@ -581,6 +697,15 @@ wireguard://yAnz5TF%2BlXXJte14tji3zlMNq%2Bhd2rYUIgJBgB3fBmk%3D@162.159.192.1:240
             })
             .collect();
         configs.push(build_probe_config(&refs, "127.0.0.1:9090", "secret"));
+        configs.push(
+            build_config(
+                &every,
+                &RoutingSettings::default(),
+                &BuildOptions::default(),
+            )
+            .unwrap(),
+        );
+        configs.push(build_probe_config(&every, "127.0.0.1:9090", "secret"));
         for (i, cfg) in configs.iter().enumerate() {
             let path = dir.join(format!("config-{i}.json"));
             std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();

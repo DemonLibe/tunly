@@ -25,15 +25,18 @@ pub struct Probe {
     secret: String,
 }
 
+/// Свободный локальный порт: берём у ОС и сразу отпускаем.
+pub fn free_port() -> Result<u16, String> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .map_err(|e| format!("Нет свободного локального порта: {e}"))
+}
+
 impl Probe {
     pub fn new() -> Result<Self, String> {
-        // Свободный порт: берём у ОС и сразу отпускаем.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map_err(|e| format!("Нет свободного порта для замера: {e}"))?
-            .port();
         Ok(Self {
-            port,
+            port: free_port()?,
             secret: uuid::Uuid::new_v4().to_string(),
         })
     }
