@@ -1,7 +1,8 @@
 {
   "name": "tunly",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
+  "author": "Sponjik, Wdloona, Claude",
   "type": "module",
   "scripts": {
     "dev": "vite",

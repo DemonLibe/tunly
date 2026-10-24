@@ -229,6 +229,10 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
           </ul>
         </section>
       ))}
+
+      <footer className="credits">
+        Tunly {__APP_VERSION__} · Разработано Sponjik, Wdloona и Claude
+      </footer>
     </>
   );
 }

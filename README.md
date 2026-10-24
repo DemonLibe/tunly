@@ -3,6 +3,8 @@
 Удобный десктопный VPN-клиент (Windows / macOS / Linux) для **VLESS + Reality** и **WireGuard**.
 Интерфейс на Tauri 2 + React, туннелем занимается [sing-box](https://github.com/SagerNet/sing-box).
 
+**Разработано Sponjik, Wdloona и Claude.**
+
 ## Возможности
 
 - **Протоколы**: VLESS (TCP/Reality, WS, gRPC, HTTPUpgrade, HTTP/2), Trojan, VMess, Shadowsocks
@@ -109,3 +111,7 @@ src/           интерфейс на React
 - Другие протоколы: Hysteria2, Trojan, Shadowsocks, VMess, xhttp.
 - На Windows — Job Object, чтобы sing-box гарантированно завершался вместе с приложением
   (на Linux это уже сделано через `PR_SET_PDEATHSIG`).
+
+## Авторы
+
+Sponjik, Wdloona и Claude.

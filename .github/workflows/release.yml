@@ -119,6 +119,8 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
           body: |
+            Разработано **Sponjik, Wdloona и Claude**.
+
             ## Установка
 
             **macOS (Apple Silicon)** — `.dmg`. Сборка без сертификата Apple: при первом запуске правый клик → «Открыть»

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Tunly",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "identifier": "app.tunly.client",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -51,6 +51,8 @@
         ],
         "displayLanguageSelector": false
       }
-    }
+    },
+    "publisher": "Sponjik, Wdloona, Claude",
+    "copyright": "© 2026 Sponjik, Wdloona, Claude"
   }
 }
