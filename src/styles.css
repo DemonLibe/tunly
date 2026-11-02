@@ -116,14 +116,17 @@ button, textarea, input { font: inherit; color: inherit; }
 .tabbar button:hover { color: var(--text); }
 .tabbar button.active { color: var(--accent); background: var(--accent-soft); }
 
+/* Уведомления — над нижней панелью: сверху они закрывали главную кнопку,
+   и клик «Отключить» попадал в уведомление. */
 .toast {
-  position: fixed; top: 62px; left: 16px; right: 16px; z-index: 10;
+  position: fixed; bottom: 92px; left: 16px; right: 16px; z-index: 10;
   padding: 12px 14px; border-radius: 14px; font-size: 14px; white-space: pre-wrap;
-  cursor: pointer; box-shadow: var(--shadow);
+  cursor: pointer; box-shadow: var(--shadow); overflow-wrap: anywhere;
+  max-height: 40vh; overflow-y: auto;
   backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
   animation: drop .25s ease-out;
 }
-@keyframes drop { from { opacity: 0; transform: translateY(-8px); } }
+@keyframes drop { from { opacity: 0; transform: translateY(8px); } }
 .toast.error { background: color-mix(in srgb, var(--danger) 16%, var(--surface-solid)); color: var(--danger); }
 .toast.info { background: color-mix(in srgb, var(--on) 16%, var(--surface-solid)); color: var(--on); }
 
@@ -370,3 +373,20 @@ textarea::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent)
 /* ---------- авторы ---------- */
 
 .credits { margin: 28px 0 4px; text-align: center; font-size: 12px; color: var(--muted); }
+
+/* ---------- автосохранение ---------- */
+
+.page-hint { margin: -8px 0 16px; }
+.save-state {
+  position: sticky; bottom: 92px; display: flex; gap: 12px; align-items: center; justify-content: center;
+  width: fit-content; max-width: 100%; margin: 16px auto 0; padding: 6px 14px; border-radius: 999px;
+  font-size: 13px; color: var(--on); background: var(--surface-solid); box-shadow: var(--shadow);
+}
+.save-state:empty { visibility: hidden; }
+.alert p { white-space: pre-wrap; }
+.save-state.error { color: var(--danger); }
+.save-state button.link { color: var(--accent); font-size: 13px; font-weight: 600; }
+
+/* Кнопка удаления, ожидающая подтверждения. */
+.icon-btn.armed { width: auto; padding: 0 10px; opacity: 1; color: #fff; background: var(--danger); font-size: 12.5px; }
+button.link.armed { color: var(--danger); font-weight: 700; }

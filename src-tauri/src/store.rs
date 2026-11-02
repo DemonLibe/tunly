@@ -52,19 +52,89 @@ impl Store {
                 ..Self::default()
             };
         };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
-            // Не теряем данные пользователя: откладываем битый файл в сторону.
-            eprintln!("state.json повреждён ({e}), начинаем с чистого состояния");
-            let _ = std::fs::rename(path, path.with_extension("json.bak"));
-            Self::default()
-        })
+        let backup = || {
+            let _ = std::fs::copy(path, path.with_extension("json.bak"));
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            eprintln!("state.json повреждён, начинаем с чистого состояния");
+            backup();
+            return Self::default();
+        };
+        let (store, skipped) = Self::from_value(&value);
+        if skipped > 0 {
+            // Копия исходного файла — на случай, если пропущенное ещё понадобится.
+            eprintln!("state.json: пропущено нечитаемых записей: {skipped}");
+            backup();
+        }
+        store
+    }
+
+    /// Разбирает состояние по частям: одна нечитаемая запись (например,
+    /// профиль протокола, который не знает эта версия) не должна стирать
+    /// все серверы и настройки разом. Возвращает число пропущенных записей.
+    fn from_value(value: &serde_json::Value) -> (Self, usize) {
+        let mut skipped = 0;
+        let list = |key: &str| -> Vec<serde_json::Value> {
+            let items = value[key].as_array().cloned().unwrap_or_default();
+            items
+        };
+        let profiles: Vec<Profile> = list("profiles")
+            .into_iter()
+            .filter_map(|v| {
+                serde_json::from_value(v).ok().or_else(|| {
+                    skipped += 1;
+                    None
+                })
+            })
+            .collect();
+        let subscriptions: Vec<Subscription> = list("subscriptions")
+            .into_iter()
+            .filter_map(|v| {
+                serde_json::from_value(v).ok().or_else(|| {
+                    skipped += 1;
+                    None
+                })
+            })
+            .collect();
+        let part = |key: &str| -> Option<serde_json::Value> {
+            let v = value.get(key)?.clone();
+            Some(v)
+        };
+        let routing = part("routing")
+            .map(|v| {
+                serde_json::from_value(v).unwrap_or_else(|_| {
+                    skipped += 1;
+                    RoutingSettings::default()
+                })
+            })
+            .unwrap_or_default();
+        let selected = part("selected")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let mut store = Self {
+            profiles,
+            subscriptions,
+            routing,
+            selected,
+            proxy_only: value["proxyOnly"].as_bool().unwrap_or(false),
+        };
+        store.fix_selection();
+        (store, skipped)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("Не удалось сохранить настройки: {e}"))
+        let err =
+            |e: std::io::Error| format!("Не удалось сохранить настройки в {}: {e}", path.display());
+        std::fs::write(&tmp, &json).map_err(err)?;
+        // На Windows замену файла может временно не дать антивирус или
+        // индексатор — тогда пишем напрямую.
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(path, json).map_err(err)?;
+        }
+        Ok(())
     }
 
     /// Серверы, к которым нужно подключаться при текущем выборе.
@@ -211,6 +281,48 @@ mod tests {
         s.remove_subscription(&s.subscriptions[0].id.clone());
         assert!(s.profiles.is_empty());
         assert_eq!(s.selected, Selection::Auto);
+    }
+
+    #[test]
+    fn unknown_profile_does_not_wipe_state() {
+        let json = serde_json::json!({
+            "profiles": [
+                { "id": "a", "name": "ok", "server": { "protocol": "shadowsocks", "host": "h", "port": 1, "method": "m", "password": "p" } },
+                { "id": "b", "name": "future", "server": { "protocol": "naive", "host": "h" } },
+            ],
+            "subscriptions": [],
+            "routing": { "mode": "only", "domains": ["a.com"], "directRu": true, "iplistGroups": ["youtube"] },
+            "selected": { "kind": "profile", "id": "b" },
+            "proxyOnly": true,
+        });
+        let (s, skipped) = Store::from_value(&json);
+        assert_eq!(skipped, 1);
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.routing.mode, crate::routing::SplitMode::Only);
+        assert_eq!(s.routing.iplist_groups, vec!["youtube"]);
+        assert!(s.proxy_only);
+        // Выбранный профиль пропал — выбор сбрасывается на «Авто».
+        assert_eq!(s.selected, Selection::Auto);
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tunly-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let mut s = Store::default();
+        s.add_profiles(vec![link(1)]);
+        s.routing.iplist_groups = vec!["discord".into()];
+        s.routing.direct_ru = true;
+        s.proxy_only = true;
+        s.save(&path).unwrap();
+        s.save(&path).unwrap(); // повторная запись поверх существующего файла
+        let loaded = Store::load(&path);
+        assert_eq!(loaded.profiles, s.profiles);
+        assert_eq!(loaded.routing, s.routing);
+        assert!(loaded.proxy_only);
+        assert!(!path.with_extension("json.bak").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

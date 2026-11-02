@@ -48,6 +48,8 @@ export interface RoutingSettings {
 export type Selection = { kind: "auto" } | { kind: "profile"; id: string };
 
 export interface AppState {
+  /** Порт локального прокси текущего подключения (режим без TUN). */
+  proxyPort: number | null;
   profiles: Profile[];
   subscriptions: Subscription[];
   routing: RoutingSettings;
@@ -68,7 +70,8 @@ export const api = {
   deleteProfile: (id: string) => invoke<void>("delete_profile", { id }),
   deleteSubscription: (id: string) => invoke<void>("delete_subscription", { id }),
   select: (selection: Selection) => invoke<void>("select", { selection }),
-  setRouting: (routing: RoutingSettings) => invoke<RoutingSettings>("set_routing", { routing }),
+  setRouting: (routing: RoutingSettings) =>
+    invoke<{ routing: RoutingSettings; rejected: string[] }>("set_routing", { routing }),
   setProxyOnly: (value: boolean) => invoke<void>("set_proxy_only", { value }),
   pingAll: () => invoke<Record<string, number | null>>("ping_all"),
   connect: () => invoke<void>("connect"),

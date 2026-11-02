@@ -1,4 +1,4 @@
-import { CSSProperties, useEffect, useState } from "react";
+import { CSSProperties, ReactNode, useEffect, useState } from "react";
 import { api, AppState, describeServer, errorText, formatBytes, Profile, Selection, Stats } from "../api";
 import type { Run } from "../App";
 import { badgeHue, countryOf } from "../country";
@@ -117,7 +117,7 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
           </div>
         )}
         {state.proxyOnly && state.connected && (
-          <div className="chip">Системный прокси · 127.0.0.1:2080</div>
+          <div className="chip">Системный прокси · 127.0.0.1:{state.proxyPort ?? "…"}</div>
         )}
       </section>
 
@@ -189,14 +189,13 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
           <div className="group-title">
             <span>{g.title}</span>
             {g.subId && (
-              <button
+              <ConfirmButton
                 className="link danger"
-                onClick={() =>
-                  confirm(`Удалить подписку «${g.title}» и все её серверы?`) && run(() => api.deleteSubscription(g.subId!))
-                }
+                confirmLabel="Точно удалить подписку?"
+                onConfirm={() => run(() => api.deleteSubscription(g.subId!))}
               >
                 Удалить подписку
-              </button>
+              </ConfirmButton>
             )}
           </div>
           <ul className="servers">
@@ -211,16 +210,14 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
                   </div>
                   <Ping value={pings[p.id]} pending={pinging && !(p.id in pings)} />
                   {!p.subscriptionId && (
-                    <button
+                    <ConfirmButton
                       className="icon-btn ghost danger"
                       title="Удалить"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (confirm(`Удалить «${p.name}»?`)) run(() => api.deleteProfile(p.id));
-                      }}
+                      confirmLabel="Удалить?"
+                      onConfirm={() => run(() => api.deleteProfile(p.id))}
                     >
                       <TrashIcon size={16} />
-                    </button>
+                    </ConfirmButton>
                   )}
                   <span className="radio" />
                 </li>
@@ -333,4 +330,40 @@ function useTraffic(connected: boolean): Traffic | null {
 function autoTitle(state: AppState, current: string | null | undefined): string {
   const server = current && state.profiles.find((p) => p.id === current);
   return server ? `Авто → ${countryOf(server.name).label}` : "Авто — самый быстрый";
+}
+
+/**
+ * Удаление в два клика. `window.confirm` во встроенном WebView (WebKit на
+ * macOS) может не показываться и всегда возвращать «нет».
+ */
+function ConfirmButton(props: {
+  className: string;
+  title?: string;
+  confirmLabel: string;
+  onConfirm: () => void;
+  children: ReactNode;
+}) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = window.setTimeout(() => setArmed(false), 3000);
+    return () => window.clearTimeout(t);
+  }, [armed]);
+  return (
+    <button
+      className={`${props.className} ${armed ? "armed" : ""}`}
+      title={props.title}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (armed) {
+          setArmed(false);
+          props.onConfirm();
+        } else {
+          setArmed(true);
+        }
+      }}
+    >
+      {armed ? props.confirmLabel : props.children}
+    </button>
+  );
 }

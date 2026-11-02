@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { api, AppState, RoutingSettings, SplitMode } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { api, AppState, errorText, SplitMode } from "../api";
 import { IPLIST_GROUPS, IPLIST_PRESET } from "../iplist";
 import type { Run } from "../App";
 
@@ -21,43 +21,110 @@ export function Routing({ state, busy, run, reconnectIfNeeded }: Props) {
   const [directRu, setDirectRu] = useState(r.directRu);
   const [groups, setGroups] = useState<string[]>(r.iplistGroups ?? []);
 
-  const toggleGroup = (id: string) =>
+  const toggleGroup = (id: string) => {
+    touched.current = true;
     setGroups((g) => (g.includes(id) ? g.filter((x) => x !== id) : [...g, id]));
+  };
 
   const applyPreset = () => {
+    touched.current = true;
     setMode("only");
     setGroups(IPLIST_PRESET);
   };
 
-  const save = () =>
+  // Настройки сохраняются сами: раньше изменения терялись при переходе на
+  // другую вкладку, если не нажать «Сохранить» внизу страницы.
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | { error: string }>("idle");
+  // Строки, которые не удалось разобрать: остальное сохранено, их — нет.
+  const [rejected, setRejected] = useState<string[]>([]);
+  const [unapplied, setUnapplied] = useState(false);
+  const draft = useRef({ mode, domains, ips, apps, directRu, groups });
+  draft.current = { mode, domains, ips, apps, directRu, groups };
+  const timer = useRef<number | null>(null);
+  const saving = useRef<Promise<void>>(Promise.resolve());
+  const touched = useRef(false);
+  const changedSinceApply = useRef(false);
+
+  /** Сохраняет черновик; результат — текст ошибки или null. */
+  const persist = (): Promise<string | null> => {
+    timer.current = null;
+    const d = draft.current;
+    setSaveState("saving");
+    const result = api
+      .setRouting({
+        mode: d.mode,
+        domains: lines(d.domains),
+        ips: lines(d.ips),
+        apps: lines(d.apps),
+        directRu: d.directRu,
+        iplistGroups: d.groups,
+      })
+      .then((saved) => {
+        setRejected(saved.rejected);
+        setSaveState("saved");
+        changedSinceApply.current = true;
+        setUnapplied(true);
+        return null;
+      })
+      .catch((e) => {
+        const error = errorText(e);
+        setSaveState({ error });
+        return error;
+      });
+    saving.current = result.then(() => {});
+    return result;
+  };
+
+  // Переключатели сохраняются сразу, текст — после паузы в наборе.
+  useEffect(() => {
+    if (!touched.current) return;
+    if (timer.current) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(persist, 500);
+  }, [mode, domains, ips, apps, directRu, groups]);
+
+  const edit =
+    <T,>(set: (v: T) => void) =>
+    (v: T) => {
+      touched.current = true;
+      set(v);
+    };
+
+  const apply = () =>
     run(async () => {
-      const routing: RoutingSettings = {
-        mode,
-        domains: lines(domains),
-        ips: lines(ips),
-        apps: lines(apps),
-        directRu,
-        iplistGroups: groups,
-      };
-      const saved = await api.setRouting(routing);
-      // Показываем, как сервер нормализовал ввод (например, обрезал https://).
-      setDomains(saved.domains.join("\n"));
-      setIps(saved.ips.join("\n"));
-      setApps(saved.apps.join("\n"));
-      setGroups(saved.iplistGroups);
+      await saving.current;
+      changedSinceApply.current = false;
+      setUnapplied(false);
       await reconnectIfNeeded();
-    }, state.connected ? "Сохранено и применено" : "Сохранено");
+    }, "Правила применены");
+
+  // Уход со вкладки: досохраняем недописанное и применяем к подключению.
+  useEffect(
+    () => () => {
+      const flush = timer.current
+        ? (window.clearTimeout(timer.current), persist())
+        : saving.current.then(() => null);
+      flush.then((error) => {
+        // Вкладка уже закрыта — ошибку показываем общим уведомлением.
+        if (error) run(() => Promise.reject(`Настройки маршрутов не сохранены: ${error}`));
+        else if (changedSinceApply.current) run(reconnectIfNeeded);
+      });
+    },
+    [],
+  );
 
   const listed = mode === "bypass" ? "идёт напрямую, мимо VPN" : "идёт через VPN";
 
   return (
     <div className="routing">
       <h2 className="page-title">Маршруты</h2>
+      <p className="muted small page-hint">
+        Изменения сохраняются автоматически{state.connected ? " и применяются при выходе с этой вкладки" : ""}.
+      </p>
       <div className="segmented">
-        <button className={mode === "bypass" ? "active" : ""} onClick={() => setMode("bypass")}>
+        <button className={mode === "bypass" ? "active" : ""} onClick={() => edit(setMode)("bypass")}>
           Всё через VPN, кроме…
         </button>
-        <button className={mode === "only" ? "active" : ""} onClick={() => setMode("only")}>
+        <button className={mode === "only" ? "active" : ""} onClick={() => edit(setMode)("only")}>
           Только выбранное
         </button>
       </div>
@@ -67,7 +134,7 @@ export function Routing({ state, busy, run, reconnectIfNeeded }: Props) {
 
       {mode === "bypass" && (
         <label className="switch card">
-          <input type="checkbox" role="switch" checked={directRu} onChange={(e) => setDirectRu(e.target.checked)} />
+          <input type="checkbox" role="switch" checked={directRu} onChange={(e) => edit(setDirectRu)(e.target.checked)} />
           <span>
             Российские сайты напрямую
             <span className="muted small"> — .ru, .рф, а также списки geosite/geoip (Госуслуги, банки и т. п.)</span>
@@ -102,13 +169,13 @@ export function Routing({ state, busy, run, reconnectIfNeeded }: Props) {
         </button>
       </section>
 
-      <Field label="Сайты" hint="youtube.com — вместе со всеми поддоменами" value={domains} onChange={setDomains} />
-      <Field label="IP-адреса и подсети" hint="1.2.3.4 или 10.0.0.0/8" value={ips} onChange={setIps} />
+      <Field label="Сайты" hint="youtube.com — вместе со всеми поддоменами" value={domains} onChange={edit(setDomains)} />
+      <Field label="IP-адреса и подсети" hint="1.2.3.4 или 10.0.0.0/8" value={ips} onChange={edit(setIps)} />
       <Field
         label="Приложения"
         hint="Имя процесса: telegram.exe, firefox, Discord"
         value={apps}
-        onChange={setApps}
+        onChange={edit(setApps)}
       />
 
       <label className="switch card">
@@ -129,10 +196,21 @@ export function Routing({ state, busy, run, reconnectIfNeeded }: Props) {
         </span>
       </label>
 
-      <div className="toolbar">
-        <button className="primary" onClick={save} disabled={busy}>
-          Сохранить
-        </button>
+      {rejected.length > 0 && (
+        <div className="alert warn">
+          <b>Эти строки не сохранены — исправьте их:</b>
+          <p>{rejected.join("\n")}</p>
+        </div>
+      )}
+      <div className={`save-state ${typeof saveState === "object" ? "error" : ""}`} role="status">
+        {saveState === "saving" && "Сохраняю…"}
+        {saveState === "saved" && (rejected.length ? "✓ Сохранено, кроме строк выше" : "✓ Сохранено")}
+        {typeof saveState === "object" && `Не сохранено: ${saveState.error}`}
+        {state.connected && unapplied && typeof saveState !== "object" && (
+          <button className="link" onClick={apply} disabled={busy}>
+            Применить сейчас
+          </button>
+        )}
       </div>
     </div>
   );

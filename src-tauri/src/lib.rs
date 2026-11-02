@@ -5,6 +5,7 @@ mod profile;
 mod routing;
 mod singbox;
 mod store;
+mod sysproxy;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -34,6 +35,9 @@ struct AppCtx {
     /// Пользователь хочет быть подключён — при падении ядра переподключаемся.
     wanted: AtomicBool,
     reconnect_attempts: AtomicU32,
+    /// Запуск и остановка ядра по одному: автопереподключение, кнопка и трей
+    /// иначе могут запускать sing-box одновременно.
+    start_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -43,6 +47,23 @@ struct Session {
     /// Тег outbound'а в конфиге → id профиля.
     tags: Vec<(String, String)>,
     started: Instant,
+    /// Порт локального прокси в режиме без TUN.
+    proxy_port: Option<u16>,
+}
+
+impl AppCtx {
+    /// Забывает текущее подключение и снимает выставленный им системный прокси.
+    fn end_session(&self) {
+        if let Some(port) = self
+            .session
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|s| s.proxy_port)
+        {
+            sysproxy::clear_if_ours(port);
+        }
+    }
 }
 
 /// Сколько раз подряд пытаться поднять упавшее ядро.
@@ -67,6 +88,8 @@ struct StateView {
     selected: Selection,
     proxy_only: bool,
     connected: bool,
+    /// Порт локального прокси текущего подключения (режим без TUN).
+    proxy_port: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -86,6 +109,12 @@ async fn get_state(ctx: State<'_, AppCtx>) -> Result<StateView, String> {
         selected: s.selected,
         proxy_only: s.proxy_only,
         connected,
+        proxy_port: ctx
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.proxy_port),
     })
 }
 
@@ -200,13 +229,17 @@ fn select(ctx: State<'_, AppCtx>, selection: Selection) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_routing(
-    ctx: State<'_, AppCtx>,
-    routing: RoutingSettings,
-) -> Result<RoutingSettings, String> {
-    let routing = routing.normalized()?;
+fn set_routing(ctx: State<'_, AppCtx>, routing: RoutingSettings) -> Result<SavedRouting, String> {
+    let (routing, rejected) = routing.normalized();
     ctx.update(|s| s.routing = routing.clone())?;
-    Ok(routing)
+    Ok(SavedRouting { routing, rejected })
+}
+
+#[derive(Serialize)]
+struct SavedRouting {
+    routing: RoutingSettings,
+    /// Строки, которые не удалось разобрать и которые не сохранены.
+    rejected: Vec<String>,
 }
 
 #[tauri::command]
@@ -255,8 +288,9 @@ async fn vpn_on(app: &AppHandle) -> Result<(), String> {
 async fn vpn_off(app: &AppHandle) {
     let ctx = app.state::<AppCtx>();
     ctx.wanted.store(false, Ordering::SeqCst);
+    let _guard = ctx.start_lock.lock().await;
     ctx.core.stop().await;
-    ctx.session.lock().unwrap().take();
+    ctx.end_session();
     set_connected(app, false);
 }
 
@@ -355,19 +389,51 @@ fn start_vpn(app: &AppHandle) -> BoxFuture<'_, Result<(), String>> {
 
 async fn start_vpn_inner(app: &AppHandle) -> Result<(), String> {
     let ctx = app.state::<AppCtx>();
-    let groups = ctx.store.lock().unwrap().routing.iplist_groups.clone();
-    net::prefetch_iplist(&singbox::iplist_files(&groups), &ctx.workdir).await?;
+    let _guard = ctx.start_lock.lock().await;
+    // Пока ждали очереди, пользователь мог нажать «Отключить».
+    if !ctx.wanted.load(Ordering::SeqCst) {
+        return Err("Подключение отменено".into());
+    }
+    let routing = ctx.store.lock().unwrap().routing.clone();
+    // Недоступный источник списков не должен оставлять пользователя совсем
+    // без VPN: подключаемся без этих правил и предупреждаем.
+    let mut warnings = Vec::new();
+    let skip_iplist =
+        net::prefetch_rule_sets(&singbox::iplist_files(&routing.iplist_groups), &ctx.workdir)
+            .await
+            .map_err(|e| {
+                warnings.push(format!(
+                    "{e}\nСписки заблокированных ресурсов временно не действуют."
+                ))
+            })
+            .is_err();
+    let wants_ru = routing.direct_ru && routing.mode == routing::SplitMode::Bypass;
+    let skip_ru = wants_ru
+        && net::prefetch_rule_sets(&singbox::ru_files(), &ctx.workdir)
+            .await
+            .map_err(|e| {
+                warnings.push(format!(
+                    "{e}\nПравило «Российские сайты напрямую» временно не действует — весь трафик идёт через VPN."
+                ))
+            })
+            .is_err();
+    if !warnings.is_empty() {
+        let _ = app.emit("notice", warnings.join("\n\n"));
+    }
 
     let controller = format!("127.0.0.1:{}", probe::free_port()?);
     let secret = uuid::Uuid::new_v4().to_string();
-    let (config, tags) = {
+    // Свободный порт вместо фиксированного: 2080 занят у NekoRay/Throne.
+    let mixed_port = probe::free_port()?;
+    let (config, tags, proxy_port) = {
         let store = ctx.store.lock().unwrap();
         let targets = store.connect_targets()?;
         let opts = BuildOptions {
             tun: !store.proxy_only,
+            mixed_port,
             controller: Some((controller.clone(), secret.clone())),
-            ..Default::default()
         };
+        let proxy_port = store.proxy_only.then_some(mixed_port);
         let tags: Vec<(String, String)> = if let [single] = targets.as_slice() {
             vec![(singbox::PROXY.to_string(), single.id.clone())]
         } else {
@@ -377,9 +443,17 @@ async fn start_vpn_inner(app: &AppHandle) -> Result<(), String> {
                 .map(|(i, p)| (singbox::server_tag(i), p.id.clone()))
                 .collect()
         };
+        let mut routing = store.routing.clone();
+        if skip_iplist {
+            routing.iplist_groups.clear();
+        }
+        if skip_ru {
+            routing.direct_ru = false;
+        }
         (
-            singbox::build_config(&targets, &store.routing, &opts)?,
+            singbox::build_config(&targets, &routing, &opts)?,
             tags,
+            proxy_port,
         )
     };
     let config_path = ctx.workdir.join("config.json");
@@ -396,14 +470,24 @@ async fn start_vpn_inner(app: &AppHandle) -> Result<(), String> {
             tauri::async_runtime::spawn(async move { reconnect(handle).await });
         }
     });
-    ctx.core
+    // Core::start сначала останавливает прежнее ядро; если новое не
+    // поднялось, VPN выключен — сообщаем об этом трею и интерфейсу.
+    if let Err(e) = ctx
+        .core
         .start(&Core::binary(), &config_path, &ctx.workdir, sink)
-        .await?;
+        .await
+    {
+        ctx.end_session();
+        set_connected(app, false);
+        return Err(e);
+    }
+    // Прежнее ядро остановлено — его системный прокси новое переписало сами.
     *ctx.session.lock().unwrap() = Some(Session {
         controller,
         secret,
         tags,
         started: Instant::now(),
+        proxy_port,
     });
     set_connected(app, true);
     Ok(())
@@ -417,8 +501,10 @@ async fn reconnect(app: AppHandle) {
         .session
         .lock()
         .unwrap()
-        .take()
+        .as_ref()
         .map(|s| s.started.elapsed());
+    // Упавшее ядро не успело снять системный прокси.
+    ctx.end_session();
     // Долгая сессия — это не «падает при старте», счёт попыток заново.
     if lasted.is_some_and(|d| d > Duration::from_secs(60)) {
         ctx.reconnect_attempts.store(0, Ordering::SeqCst);
@@ -440,9 +526,12 @@ async fn reconnect(app: AppHandle) {
             }
         }
     }
-    ctx.wanted.store(false, Ordering::SeqCst);
-    let _ = app.emit("core-failed", ());
-    set_connected(&app, false);
+    // Сюда попадаем и когда пользователь сам отключился во время попыток —
+    // тогда о сбое не сообщаем.
+    if ctx.wanted.swap(false, Ordering::SeqCst) {
+        let _ = app.emit("core-failed", ());
+        set_connected(&app, false);
+    }
 }
 
 #[tauri::command]
@@ -542,6 +631,7 @@ pub fn run() {
                 session: Mutex::new(None),
                 wanted: AtomicBool::new(false),
                 reconnect_attempts: AtomicU32::new(0),
+                start_lock: tokio::sync::Mutex::new(()),
             });
             setup_tray(app)?;
             tauri::async_runtime::spawn(auto_refresh_subscriptions(app.handle().clone()));
@@ -577,6 +667,7 @@ pub fn run() {
         RunEvent::Exit => {
             let ctx = app.state::<AppCtx>();
             tauri::async_runtime::block_on(ctx.core.stop());
+            ctx.end_session();
         }
         // macOS: клик по иконке в Dock возвращает спрятанное окно.
         #[cfg(target_os = "macos")]

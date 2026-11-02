@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::profile::decode_base64;
-use crate::singbox::IplistFile;
+use crate::singbox::RuleSetFile;
 
 pub struct FetchedSubscription {
     pub title: Option<String>,
@@ -85,10 +85,10 @@ fn is_certificate_error(detail: &str) -> bool {
     .any(|k| d.contains(k))
 }
 
-/// Заранее скачивает списки iplist.opencck.org в `dir`, чтобы sing-box стартовал
-/// с ними (`initial_path`), даже если сам скачать не сможет. Свежие (моложе
-/// суток) не перекачиваются; при сбое загрузки годится и старая копия.
-pub async fn prefetch_iplist(files: &[IplistFile], dir: &Path) -> Result<(), String> {
+/// Заранее скачивает rule-set'ы в `dir`, чтобы sing-box стартовал с ними
+/// (`initial_path`), даже если сам скачать не сможет. Свежие (моложе суток)
+/// не перекачиваются; при сбое загрузки годится и старая копия.
+pub async fn prefetch_rule_sets(files: &[RuleSetFile], dir: &Path) -> Result<(), String> {
     const FRESH: Duration = Duration::from_secs(24 * 60 * 60);
     let client = reqwest::Client::builder()
         .user_agent(concat!("Tunly/", env!("CARGO_PKG_VERSION")))
@@ -115,16 +115,16 @@ pub async fn prefetch_iplist(files: &[IplistFile], dir: &Path) -> Result<(), Str
             Err(_) if age.is_some() => {} // старая копия лучше, чем никакой
             Err(e) => {
                 return Err(format!(
-                "Не удалось скачать списки заблокированных ресурсов с iplist.opencck.org: {e}\n\n\
-                     Проверьте интернет или отключите группы на вкладке «Маршруты»."
-            ))
+                    "Не удалось скачать {}: {e}",
+                    f.url.split('/').nth(2).unwrap_or("список")
+                ))
             }
         }
     }
     Ok(())
 }
 
-async fn download_list(client: &reqwest::Client, f: &IplistFile) -> Result<Vec<u8>, String> {
+async fn download_list(client: &reqwest::Client, f: &RuleSetFile) -> Result<Vec<u8>, String> {
     let resp = client
         .get(&f.url)
         .send()

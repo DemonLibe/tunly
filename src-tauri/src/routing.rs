@@ -33,54 +33,75 @@ pub struct RoutingSettings {
 
 impl RoutingSettings {
     /// Приводит введённые пользователем списки к виду, понятному sing-box.
-    /// Мусор не отбрасывается молча: ошибка указывает на конкретную строку.
-    pub fn normalized(self) -> Result<Self, String> {
-        Ok(Self {
-            domains: dedup(
-                self.domains
-                    .iter()
-                    .filter_map(|d| normalize_domain(d))
-                    .collect(),
-            ),
-            ips: dedup(
-                self.ips
-                    .iter()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(normalize_ip)
-                    .collect::<Result<_, _>>()?,
-            ),
-            apps: dedup(
-                self.apps
-                    .iter()
-                    .map(|a| a.trim().to_string())
-                    .filter(|a| !a.is_empty())
-                    .collect(),
-            ),
-            iplist_groups: {
-                let mut groups: Vec<String> = self
-                    .iplist_groups
-                    .iter()
-                    .map(|g| g.trim().to_lowercase())
-                    .filter(|g| !g.is_empty())
-                    .collect();
-                if let Some(bad) = groups.iter().find(|g| {
-                    !g.chars()
+    /// Ошибочные строки не мешают сохранить остальное: они пропускаются и
+    /// возвращаются вторым значением, чтобы показать их пользователю.
+    pub fn normalized(self) -> (Self, Vec<String>) {
+        let mut rejected = Vec::new();
+        let mut keep = |result: Result<String, String>| match result {
+            Ok(v) => Some(v),
+            Err(e) => {
+                rejected.push(e);
+                None
+            }
+        };
+        let domains = dedup(
+            self.domains
+                .iter()
+                .map(|d| d.trim())
+                .filter(|d| !d.is_empty())
+                .filter_map(|d| keep(normalize_domain(d)))
+                .collect(),
+        );
+        let ips = dedup(
+            self.ips
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| keep(normalize_ip(s)))
+                .collect(),
+        );
+        let mut groups: Vec<String> = self
+            .iplist_groups
+            .iter()
+            .map(|g| g.trim().to_lowercase())
+            .filter(|g| !g.is_empty())
+            .filter_map(|g| {
+                keep(
+                    if g.chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                }) {
-                    return Err(format!("«{bad}» — некорректное имя группы iplist"));
-                }
-                // Порядок не важен, а от него зависит тег rule-set'а в кэше.
-                groups.sort();
-                dedup(groups)
+                    {
+                        Ok(g)
+                    } else {
+                        Err(format!("«{g}» — некорректное имя группы iplist"))
+                    },
+                )
+            })
+            .collect();
+        // Порядок не важен, а от него зависит тег rule-set'а в кэше.
+        groups.sort();
+        let apps = dedup(
+            self.apps
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect(),
+        );
+        (
+            Self {
+                domains,
+                ips,
+                apps,
+                iplist_groups: dedup(groups),
+                ..self
             },
-            ..self
-        })
+            rejected,
+        )
     }
 }
 
-/// `https://www.YouTube.com/watch` → `www.youtube.com`, `*.example.com` → `example.com`.
-fn normalize_domain(input: &str) -> Option<String> {
+/// `https://www.YouTube.com/watch` → `youtube.com`, `*.example.com` → `example.com`,
+/// `пример.рф` → `xn--e1afmkfd.xn--p1ai` (sing-box сравнивает домены в punycode).
+fn normalize_domain(input: &str) -> Result<String, String> {
     let s = input.trim().to_lowercase();
     let s = s.split_once("://").map(|(_, rest)| rest).unwrap_or(&s);
     let s = s.split(['/', '?', '#']).next().unwrap_or("");
@@ -89,7 +110,17 @@ fn normalize_domain(input: &str) -> Option<String> {
         .trim_start_matches('.')
         .trim_end_matches('.');
     let s = s.rsplit_once(':').map(|(h, _)| h).unwrap_or(s);
-    (!s.is_empty()).then(|| s.to_string())
+    // Ссылки обычно копируют с «www.», а правило для www.site.com не покрыло
+    // бы сам site.com и остальные его поддомены.
+    let s = s
+        .strip_prefix("www.")
+        .filter(|r| r.contains('.'))
+        .unwrap_or(s);
+    let bad = || format!("«{}» — не похоже на адрес сайта", input.trim());
+    match url::Host::parse(s) {
+        Ok(url::Host::Domain(d)) if !d.is_empty() && !d.contains(' ') => Ok(d),
+        _ => Err(bad()),
+    }
 }
 
 fn normalize_ip(input: &str) -> Result<String, String> {
@@ -137,11 +168,8 @@ mod tests {
             ..Default::default()
         }
         .normalized()
-        .unwrap();
-        assert_eq!(
-            r.domains,
-            vec!["www.youtube.com", "example.com", "host.local"]
-        );
+        .0;
+        assert_eq!(r.domains, vec!["youtube.com", "example.com", "host.local"]);
         assert_eq!(r.ips, vec!["10.0.0.0/8", "1.1.1.1/32", "2001:db8::1/128"]);
         assert_eq!(r.apps, vec!["Telegram.exe"]);
         assert!(r.iplist_groups.is_empty());
@@ -154,21 +182,32 @@ mod tests {
             ..Default::default()
         }
         .normalized()
-        .unwrap();
+        .0;
         assert_eq!(r.iplist_groups, vec!["discord", "youtube"]);
-        let bad = RoutingSettings {
-            iplist_groups: vec!["you&tube".into()],
+        let (r, rejected) = RoutingSettings {
+            iplist_groups: vec!["you&tube".into(), "ai".into()],
             ..Default::default()
-        };
-        assert!(bad.normalized().is_err());
+        }
+        .normalized();
+        assert_eq!(r.iplist_groups, vec!["ai"]);
+        assert_eq!(rejected.len(), 1);
     }
 
     #[test]
-    fn rejects_bad_ip() {
-        let r = RoutingSettings {
-            ips: vec!["10.0.0.0/33".into()],
+    fn bad_lines_are_skipped_not_blocking() {
+        let (r, rejected) = RoutingSettings {
+            domains: vec![
+                "instagram.com".into(),
+                "не сайт вообще".into(),
+                "пример.рф".into(),
+            ],
+            ips: vec!["10.0.0.0/33".into(), "8.8.8.8".into()],
             ..Default::default()
-        };
-        assert!(r.normalized().unwrap_err().contains("маска"));
+        }
+        .normalized();
+        assert_eq!(r.domains, vec!["instagram.com", "xn--e1afmkfd.xn--p1ai"]);
+        assert_eq!(r.ips, vec!["8.8.8.8/32"]);
+        assert_eq!(rejected.len(), 2, "{rejected:?}");
+        assert!(rejected.iter().any(|e| e.contains("маска")));
     }
 }

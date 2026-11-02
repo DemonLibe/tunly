@@ -412,8 +412,7 @@ fn route(r: &RoutingSettings) -> Value {
     if direct_ru(r) {
         rules.push(json!({ "domain_suffix": RU_SUFFIXES, "outbound": DIRECT }));
         rules.push(json!({ "rule_set": [RU_GEOSITE, RU_GEOIP], "outbound": DIRECT }));
-        rule_sets.push(remote_rule_set(RU_GEOSITE, "sing-geosite"));
-        rule_sets.push(remote_rule_set(RU_GEOIP, "sing-geoip"));
+        rule_sets.extend(ru_files().iter().map(remote_rule_set));
     }
 
     let mut route = json!({
@@ -471,9 +470,11 @@ struct IplistRuleSets {
     rule_sets: Vec<Value>,
 }
 
-/// Один список iplist.opencck.org: откуда качать и куда приложение заранее
-/// кладёт копию (относительно рабочего каталога sing-box).
-pub struct IplistFile {
+/// Удалённый rule-set: откуда качать и куда приложение заранее кладёт копию
+/// (относительно рабочего каталога sing-box). Если sing-box не сможет скачать
+/// список при старте и копии нет, ядро не запустится вовсе — поэтому копию
+/// готовит приложение, а sing-box стартует с ней (`initial_path`).
+pub struct RuleSetFile {
     pub tag: String,
     pub url: String,
     pub file: String,
@@ -482,20 +483,20 @@ pub struct IplistFile {
 
 /// Домены и IPv4-подсети выбранных групп — одной ссылкой на каждый вид.
 /// В имени — набор групп, чтобы смена групп не подхватила старый список.
-pub fn iplist_files(groups: &[String]) -> Vec<IplistFile> {
+pub fn iplist_files(groups: &[String]) -> Vec<RuleSetFile> {
     if groups.is_empty() {
         return vec![];
     }
     let suffix = groups.join("_");
     let query: String = groups.iter().map(|g| format!("&group={g}")).collect();
     vec![
-        IplistFile {
+        RuleSetFile {
             tag: format!("iplist-domains-{suffix}"),
             url: format!("{IPLIST_URL}?format=singbox&data=domains{query}"),
             file: format!("iplist-domains-{suffix}.json"),
             binary: false,
         },
-        IplistFile {
+        RuleSetFile {
             tag: format!("iplist-ip-{suffix}"),
             url: format!("{IPLIST_URL}?format=srs&data=cidr4{query}"),
             file: format!("iplist-ip-{suffix}.srs"),
@@ -535,12 +536,26 @@ fn iplist_rule_sets(groups: &[String]) -> Option<IplistRuleSets> {
     })
 }
 
-fn remote_rule_set(tag: &str, repo: &str) -> Value {
+/// Списки geosite/geoip для «российских сайтов напрямую».
+pub fn ru_files() -> Vec<RuleSetFile> {
+    [(RU_GEOSITE, "sing-geosite"), (RU_GEOIP, "sing-geoip")]
+        .into_iter()
+        .map(|(tag, repo)| RuleSetFile {
+            tag: tag.to_string(),
+            url: format!("https://raw.githubusercontent.com/SagerNet/{repo}/rule-set/{tag}.srs"),
+            file: format!("{tag}.srs"),
+            binary: true,
+        })
+        .collect()
+}
+
+fn remote_rule_set(f: &RuleSetFile) -> Value {
     json!({
         "type": "remote",
-        "tag": tag,
+        "tag": f.tag,
         "format": "binary",
-        "url": format!("https://raw.githubusercontent.com/SagerNet/{repo}/rule-set/{tag}.srs"),
+        "url": f.url,
+        "initial_path": f.file,
     })
 }
 

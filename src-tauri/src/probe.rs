@@ -59,7 +59,8 @@ impl Probe {
         tags: &[String],
         url: &str,
     ) -> Result<Vec<Option<u32>>, String> {
-        let path = workdir.join("probe.json");
+        // Своё имя на каждый замер: параллельные замеры не затирают друг друга.
+        let path = workdir.join(format!("probe-{}.json", self.port));
         std::fs::write(&path, serde_json::to_vec(config).unwrap())
             .map_err(|e| format!("Не удалось записать конфигурацию замера: {e}"))?;
 
