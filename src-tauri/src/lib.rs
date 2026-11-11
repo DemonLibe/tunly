@@ -1,3 +1,4 @@
+mod autostart;
 mod engine;
 mod net;
 mod probe;
@@ -23,7 +24,7 @@ use crate::engine::{Core, CoreEvent};
 use crate::profile::{parse_import, Profile};
 use crate::routing::RoutingSettings;
 use crate::singbox::BuildOptions;
-use crate::store::{Selection, Store, Subscription};
+use crate::store::{AppSettings, Selection, Store, Subscription};
 
 struct AppCtx {
     store: Mutex<Store>,
@@ -38,6 +39,8 @@ struct AppCtx {
     /// Запуск и остановка ядра по одному: автопереподключение, кнопка и трей
     /// иначе могут запускать sing-box одновременно.
     start_lock: tokio::sync::Mutex<()>,
+    /// Ошибка автоподключения при запуске: интерфейс забирает её, когда загрузится.
+    startup_notice: Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -90,6 +93,9 @@ struct StateView {
     connected: bool,
     /// Порт локального прокси текущего подключения (режим без TUN).
     proxy_port: Option<u16>,
+    settings: AppSettings,
+    /// Запускается ли Tunly при входе в систему.
+    autostart: bool,
 }
 
 #[derive(Serialize)]
@@ -99,7 +105,7 @@ struct ImportReport {
 }
 
 #[tauri::command]
-async fn get_state(ctx: State<'_, AppCtx>) -> Result<StateView, String> {
+async fn get_state(app: AppHandle, ctx: State<'_, AppCtx>) -> Result<StateView, String> {
     let connected = ctx.core.is_running().await;
     let s = ctx.store.lock().unwrap().clone();
     Ok(StateView {
@@ -115,6 +121,102 @@ async fn get_state(ctx: State<'_, AppCtx>) -> Result<StateView, String> {
             .unwrap()
             .as_ref()
             .and_then(|s| s.proxy_port),
+        settings: s.settings,
+        autostart: autostart::is_enabled(&app),
+    })
+}
+
+#[tauri::command]
+fn set_settings(ctx: State<'_, AppCtx>, settings: AppSettings) -> Result<(), String> {
+    ctx.update(|s| s.settings = settings)
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    autostart::set(&app, enabled)
+}
+
+#[tauri::command]
+fn rename_profile(ctx: State<'_, AppCtx>, id: String, name: String) -> Result<(), String> {
+    ctx.update(|s| s.rename_profile(&id, &name))?
+}
+
+/// Буфер обмена читается на стороне Rust: во встроенном WebView
+/// `navigator.clipboard` доступен не везде и спрашивает разрешение.
+#[tauri::command]
+fn read_clipboard(app: AppHandle) -> Result<String, String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    app.clipboard()
+        .read_text()
+        .map_err(|_| "В буфере обмена нет текста".to_string())
+}
+
+#[tauri::command]
+fn write_clipboard(app: AppHandle, text: String) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    app.clipboard()
+        .write_text(text)
+        .map_err(|e| format!("Не удалось скопировать: {e}"))
+}
+
+#[tauri::command]
+fn take_startup_notice(ctx: State<'_, AppCtx>) -> Option<String> {
+    ctx.startup_notice.lock().unwrap().take()
+}
+
+#[derive(Serialize)]
+struct IpInfo {
+    ip: String,
+    /// Двухбуквенный код страны.
+    country: Option<String>,
+}
+
+/// Внешний IP, каким его видят сайты: наглядная проверка, что VPN работает.
+/// В режиме системного прокси запрос идёт через локальный прокси, в TUN —
+/// как любой трафик системы.
+#[tauri::command]
+async fn external_ip(ctx: State<'_, AppCtx>) -> Result<Option<IpInfo>, String> {
+    let proxy_port = ctx
+        .session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|s| s.proxy_port);
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(6));
+    builder = match proxy_port {
+        Some(port) => builder.proxy(
+            reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?,
+        ),
+        None => builder.no_proxy(),
+    };
+    let client = builder.build().map_err(|e| e.to_string())?;
+    let Ok(resp) = client
+        .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .send()
+        .await
+    else {
+        return Ok(None);
+    };
+    let Ok(text) = resp.text().await else {
+        return Ok(None);
+    };
+    Ok(parse_trace(&text))
+}
+
+/// Ответ Cloudflare `/cdn-cgi/trace`: строки `ключ=значение`.
+fn parse_trace(text: &str) -> Option<IpInfo> {
+    let field = |name: &str| {
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let ip = field("ip")?;
+    ip.parse::<std::net::IpAddr>().ok()?;
+    Some(IpInfo {
+        ip,
+        country: field("loc").filter(|c| c.len() == 2 && c != "XX"),
     })
 }
 
@@ -137,8 +239,12 @@ async fn import_text(
         if profiles.is_empty() {
             return Err(no_servers_error(&errors));
         }
-        let added =
-            ctx.update(|s| s.upsert_subscription(text, fetched.title, insecure, profiles))?;
+        let usage = fetched.usage;
+        let added = ctx.update(|s| {
+            let added = s.upsert_subscription(text, fetched.title, insecure, profiles);
+            s.set_subscription_usage(text, usage);
+            added
+        })?;
         return Ok(ImportReport { added, errors });
     }
 
@@ -186,13 +292,15 @@ async fn refresh_subs(
     let mut errors = Vec::new();
     ctx.update(|store| {
         for ((url, insecure), result) in subs.iter().zip(results) {
-            match result.map(|f| (f.title, parse_import(&f.body).0)) {
-                Ok((title, profiles)) if !profiles.is_empty() => {
+            match result.map(|f| (f.title, f.usage, parse_import(&f.body).0)) {
+                Ok((title, usage, profiles)) if !profiles.is_empty() => {
                     store.upsert_subscription(url, title, *insecure, profiles);
+                    store.set_subscription_usage(url, usage);
                 }
-                Ok(_) => errors.push(format!("{url}: нет поддерживаемых серверов")),
+                Ok(_) => errors.push(format!("{}: нет поддерживаемых серверов", host_of(url))),
                 Err(e) => errors.push(format!(
-                    "{url}: {}",
+                    "{}: {}",
+                    host_of(url),
                     e.strip_prefix(net::UNTRUSTED_CERT).unwrap_or(&e)
                 )),
             }
@@ -602,8 +710,16 @@ fn get_logs(ctx: State<'_, AppCtx>) -> Vec<String> {
     ctx.core.recent_logs(500)
 }
 
+/// Адрес подписки содержит токен доступа — в сообщениях показываем только хост.
+fn host_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "подписка".into())
+}
+
 fn no_servers_error(errors: &[String]) -> String {
-    let mut msg = "Не найдено поддерживаемых серверов (VLESS, WireGuard).".to_string();
+    let mut msg = "Не найдено серверов, которые умеет Tunly.".to_string();
     for e in errors.iter().take(5) {
         msg.push_str("\n• ");
         msg.push_str(e);
@@ -619,7 +735,22 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_window(app)
         }))
+        .plugin(tauri_plugin_clipboard_manager::init())
+        // Окно помнит размер и положение. Видимостью управляем сами (трей).
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION,
+                )
+                .build(),
+        )
         .setup(|app| {
+            #[cfg(not(windows))]
+            app.handle().plugin(tauri_plugin_autostart::init(
+                tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                Some(vec![autostart::HIDDEN_ARG]),
+            ))?;
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let state_file = dir.join("state.json");
@@ -632,8 +763,28 @@ pub fn run() {
                 wanted: AtomicBool::new(false),
                 reconnect_attempts: AtomicU32::new(0),
                 start_lock: tokio::sync::Mutex::new(()),
+                startup_notice: Mutex::new(None),
             });
             setup_tray(app)?;
+            // При автозапуске с системой окно не показываем — живём в трее.
+            if !std::env::args().any(|a| a == autostart::HIDDEN_ARG) {
+                show_window(app.handle());
+            }
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let ctx = handle.state::<AppCtx>();
+                let wanted = {
+                    let store = ctx.store.lock().unwrap();
+                    store.settings.autoconnect && !store.profiles.is_empty()
+                };
+                if wanted {
+                    if let Err(e) = vpn_on(&handle).await {
+                        *ctx.startup_notice.lock().unwrap() =
+                            Some(format!("Автоподключение не удалось.\n{e}"));
+                        let _ = handle.emit("notice-pending", ());
+                    }
+                }
+            });
             tauri::async_runtime::spawn(auto_refresh_subscriptions(app.handle().clone()));
             Ok(())
         })
@@ -658,6 +809,13 @@ pub fn run() {
             disconnect,
             stats,
             get_logs,
+            set_settings,
+            set_autostart,
+            rename_profile,
+            read_clipboard,
+            write_clipboard,
+            take_startup_notice,
+            external_ip,
         ])
         .build(tauri::generate_context!())
         .expect("ошибка запуска приложения");
@@ -674,4 +832,19 @@ pub fn run() {
         RunEvent::Reopen { .. } => show_window(app),
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_trace;
+
+    #[test]
+    fn cloudflare_trace() {
+        let info =
+            parse_trace("fl=1\nh=www.cloudflare.com\nip=203.0.113.7\nts=1\nloc=DE\n").unwrap();
+        assert_eq!(info.ip, "203.0.113.7");
+        assert_eq!(info.country.as_deref(), Some("DE"));
+        assert!(parse_trace("<html>blocked</html>").is_none());
+        assert!(parse_trace("ip=not-an-ip\nloc=DE").is_none());
+    }
 }

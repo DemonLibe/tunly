@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, AppState, errorText } from "./api";
+import { api, AppState, errorText, looksImportable, UNTRUSTED_CERT } from "./api";
 import { Home } from "./components/Home";
 import { Import } from "./components/Import";
 import { Routing } from "./components/Routing";
-import { Logs } from "./components/Logs";
-import { HomeIcon, LogIcon, PlusIcon, RouteIcon } from "./icons";
+import { Settings } from "./components/Settings";
+import { GearIcon, HomeIcon, PlusIcon, RouteIcon } from "./icons";
+import { applyTheme } from "./theme";
 
-type Tab = "home" | "import" | "routing" | "logs";
+type Tab = "home" | "import" | "routing" | "settings";
 
 const TABS = [
   { id: "home", label: "VPN", icon: HomeIcon },
   { id: "import", label: "Добавить", icon: PlusIcon },
   { id: "routing", label: "Маршруты", icon: RouteIcon },
-  { id: "logs", label: "Журнал", icon: LogIcon },
+  { id: "settings", label: "Настройки", icon: GearIcon },
 ] as const;
 
 export type Notice = { kind: "error" | "info"; text: string } | null;
@@ -26,11 +27,15 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [connectedSince, setConnectedSince] = useState<number | null>(null);
+  // Текст, с которым открывается вкладка «Добавить» (например, подписка,
+  // для которой нужно подтвердить сертификат).
+  const [importDraft, setImportDraft] = useState("");
   const noticeTimer = useRef<number>();
 
   const refresh = useCallback(async () => {
     const s = await api.getState();
     setState(s);
+    applyTheme(s.settings.theme);
     setConnectedSince((prev) => (s.connected ? (prev ?? Date.now()) : null));
   }, []);
 
@@ -42,16 +47,21 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    refresh().catch((e) => show({ kind: "error", text: errorText(e) }));
+    const startupNotice = () =>
+      api.takeStartupNotice().then((text) => text && show({ kind: "error", text }));
+    refresh()
+      .then(startupNotice)
+      .catch((e) => show({ kind: "error", text: errorText(e) }));
     const unlisteners = [
       // Состояние меняется и из трея, и при автопереподключении.
       listen<boolean>("core-state", () => refresh()),
       listen("state-changed", () => refresh()),
+      listen("notice-pending", startupNotice),
       listen<number>("core-reconnecting", (e) =>
         show({ kind: "info", text: `Соединение прервалось — переподключаюсь (попытка ${e.payload} из 3)…` }),
       ),
       listen("core-failed", () =>
-        show({ kind: "error", text: "Не удалось восстановить соединение. Подробности — в журнале." }),
+        show({ kind: "error", text: "Не удалось восстановить соединение. Подробности — в журнале (Настройки)." }),
       ),
       listen<string>("notice", (e) => show({ kind: "error", text: e.payload })),
     ];
@@ -83,6 +93,55 @@ export default function App() {
     if ((await api.getState()).connected) await api.connect();
   }, []);
 
+  /** Импорт без похода на вкладку «Добавить»: вставка из буфера, Ctrl+V. */
+  const quickImport = useCallback(
+    (text: string) =>
+      run(async () => {
+        let report;
+        try {
+          report = await api.importText(text);
+        } catch (e) {
+          if (!errorText(e).startsWith(UNTRUSTED_CERT)) throw e;
+          // Сертификат подписки нужно подтвердить — это делается на вкладке «Добавить».
+          setImportDraft(text);
+          setTab("import");
+          return false;
+        }
+        setTab("home");
+        if (report.errors.length) {
+          throw `Добавлено серверов: ${report.added}. Пропущено:\n• ${report.errors.slice(0, 5).join("\n• ")}`;
+        }
+        if (report.added === 0) throw "Эти серверы уже есть в списке.";
+      }, "Серверы добавлены"),
+    [run],
+  );
+
+  const pasteFromClipboard = useCallback(async () => {
+    const text = await api.readClipboard().catch(() => "");
+    if (!looksImportable(text)) {
+      show({
+        kind: "error",
+        text: "В буфере обмена нет ссылки на сервер или подписку. Скопируйте ссылку (vless://, https://…) и попробуйте снова.",
+      });
+      return;
+    }
+    await quickImport(text);
+  }, [quickImport, show]);
+
+  // Ctrl+V в любом месте окна, кроме полей ввода, сразу добавляет серверы.
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("textarea, input")) return;
+      const text = e.clipboardData?.getData("text") ?? "";
+      if (!looksImportable(text)) return;
+      e.preventDefault();
+      quickImport(text);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [quickImport]);
+
   if (!state) return <div className="splash" />;
 
   return (
@@ -101,7 +160,7 @@ export default function App() {
       </header>
 
       {notice && (
-        <div className={`toast ${notice.kind}`} onClick={() => setNotice(null)} role="status">
+        <div className={`toast ${notice.kind}`} onClick={() => setNotice(null)} role="status" title="Нажмите, чтобы скрыть">
           {notice.text}
         </div>
       )}
@@ -112,14 +171,33 @@ export default function App() {
             state={state}
             busy={busy}
             run={run}
+            notify={(text) => show({ kind: "info", text })}
             connectedSince={connectedSince}
             reconnectIfNeeded={reconnectIfNeeded}
             goImport={() => setTab("import")}
+            onPaste={pasteFromClipboard}
           />
         )}
-        {tab === "import" && <Import busy={busy} run={run} onDone={() => setTab("home")} />}
+        {tab === "import" && (
+          <Import
+            busy={busy}
+            run={run}
+            initialText={importDraft}
+            onDone={() => {
+              setImportDraft("");
+              setTab("home");
+            }}
+          />
+        )}
         {tab === "routing" && <Routing state={state} busy={busy} run={run} reconnectIfNeeded={reconnectIfNeeded} />}
-        {tab === "logs" && <Logs />}
+        {tab === "settings" && (
+          <Settings
+            state={state}
+            run={run}
+            notify={(text) => show({ kind: "info", text })}
+            reconnectIfNeeded={reconnectIfNeeded}
+          />
+        )}
       </main>
 
       <nav className="tabbar">

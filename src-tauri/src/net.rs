@@ -5,10 +5,32 @@ use std::time::{Duration, SystemTime};
 
 use crate::profile::decode_base64;
 use crate::singbox::RuleSetFile;
+use crate::store::SubscriptionUsage;
 
 pub struct FetchedSubscription {
     pub title: Option<String>,
     pub body: String,
+    pub usage: Option<SubscriptionUsage>,
+}
+
+/// `upload=123; download=456; total=1000; expire=1767225600`
+fn parse_userinfo(header: &str) -> Option<SubscriptionUsage> {
+    let mut found = false;
+    let mut field = |name: &str| {
+        header
+            .split(';')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+            .inspect(|_| found = true)
+            .unwrap_or(0)
+    };
+    let usage = SubscriptionUsage {
+        used: field("upload").saturating_add(field("download")),
+        total: field("total"),
+        expire: field("expire"),
+    };
+    found.then_some(usage)
 }
 
 /// Префикс ошибки «сертификат сервера подписки не прошёл проверку». Интерфейс
@@ -50,11 +72,16 @@ pub async fn fetch_subscription(url: &str, insecure: bool) -> Result<FetchedSubs
         })
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
+    let usage = resp
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_userinfo);
     let body = resp
         .text()
         .await
         .map_err(|e| format!("Не удалось прочитать подписку: {}", error_chain(&e)))?;
-    Ok(FetchedSubscription { title, body })
+    Ok(FetchedSubscription { title, body, usage })
 }
 
 /// reqwest печатает только верхний уровень («error sending request»),
@@ -144,4 +171,19 @@ async fn download_list(client: &reqwest::Client, f: &RuleSetFile) -> Result<Vec<
         return Err("сервис вернул не список rule-set".into());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn userinfo_header() {
+        let u = parse_userinfo("upload=100; download=900;total=5000; expire=1767225600").unwrap();
+        assert_eq!((u.used, u.total, u.expire), (1000, 5000, 1767225600));
+        // Безлимит без срока.
+        let u = parse_userinfo("upload=1; download=2; total=0").unwrap();
+        assert_eq!((u.used, u.total, u.expire), (3, 0, 0));
+        assert!(parse_userinfo("nothing useful").is_none());
+    }
 }

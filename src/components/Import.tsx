@@ -1,17 +1,32 @@
 import { useEffect, useRef, useState } from "react";
-import { api, errorText, UNTRUSTED_CERT } from "../api";
+import { api, errorText, looksImportable, UNTRUSTED_CERT } from "../api";
 import type { Run } from "../App";
 import { decodeQr } from "../qr";
-import { QrIcon } from "../icons";
+import { ClipboardIcon, QrIcon } from "../icons";
 
 interface Props {
   busy: boolean;
   run: Run;
+  /** Текст, с которым открыть вкладку (например, подписка, ждущая подтверждения). */
+  initialText?: string;
   onDone: () => void;
 }
 
-export function Import({ busy, run, onDone }: Props) {
-  const [text, setText] = useState("");
+export function Import({ busy, run, initialText = "", onDone }: Props) {
+  const [text, setText] = useState(initialText);
+  const [pasteError, setPasteError] = useState<string | null>(null);
+
+  const paste = async () => {
+    setPasteError(null);
+    const clip = await api.readClipboard().catch(() => "");
+    if (clip.trim()) setText(clip.trim());
+    else setPasteError("В буфере обмена нет текста. Скопируйте ссылку и попробуйте снова.");
+  };
+
+  // Открыли с готовой ссылкой — сразу пробуем добавить (появится запрос про сертификат).
+  useEffect(() => {
+    if (initialText && looksImportable(initialText)) submit();
+  }, []);
   const [qrError, setQrError] = useState<string | null>(null);
   // Подписка по https с непроверяемым сертификатом (частый случай у 3x-ui на IP-адресе).
   const [certHost, setCertHost] = useState<string | null>(null);
@@ -100,6 +115,10 @@ export function Import({ busy, run, onDone }: Props) {
       </div>
 
       <div className="toolbar">
+        <button onClick={paste}>
+          <ClipboardIcon size={18} />
+          Вставить
+        </button>
         <button onClick={() => fileInput.current?.click()}>
           <QrIcon size={18} />
           QR из картинки
@@ -137,6 +156,7 @@ export function Import({ busy, run, onDone }: Props) {
           </div>
         </div>
       )}
+      {pasteError && <div className="alert error">{pasteError}</div>}
       {qrError && <div className="alert error">{qrError}</div>}
     </div>
   );

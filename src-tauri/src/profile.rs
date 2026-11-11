@@ -17,6 +17,10 @@ pub struct Profile {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_id: Option<String>,
+    /// Ссылка, из которой сервер импортирован, — чтобы им можно было
+    /// поделиться или перенести на телефон по QR-коду.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
     pub server: Server,
 }
 
@@ -255,6 +259,12 @@ pub fn parse_import(text: &str) -> (Vec<Profile>, Vec<String>) {
 }
 
 pub fn parse_link(link: &str) -> Result<Profile, String> {
+    let mut profile = parse_link_inner(link)?;
+    profile.link = Some(link.trim().to_string());
+    Ok(profile)
+}
+
+fn parse_link_inner(link: &str) -> Result<Profile, String> {
     let scheme = link
         .split_once("://")
         .map(|(s, _)| s.to_ascii_lowercase())
@@ -402,6 +412,7 @@ fn profile(name: String, server: Server) -> Profile {
         id: new_id(),
         name,
         subscription_id: None,
+        link: None,
         server,
     }
 }
@@ -719,6 +730,7 @@ fn parse_wg_link(link: &str) -> Result<Profile, String> {
         id: new_id(),
         name: name.trim().to_string(),
         subscription_id: None,
+        link: None,
         server: Server::Wireguard(WireGuard {
             host,
             port,
@@ -783,6 +795,7 @@ pub fn parse_wg_conf(text: &str) -> Result<Profile, String> {
         id: new_id(),
         name: format!("WG {host}"),
         subscription_id: None,
+        link: None,
         server: Server::Wireguard(WireGuard {
             host,
             port,

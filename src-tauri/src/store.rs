@@ -28,6 +28,38 @@ pub struct Subscription {
     /// Загружать без проверки TLS-сертификата (пользователь согласился).
     #[serde(default)]
     pub insecure: bool,
+    /// Расход трафика и срок действия, если панель их сообщает.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SubscriptionUsage>,
+}
+
+/// Заголовок `subscription-userinfo` (Marzban, 3x-ui, Remnawave и др.).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubscriptionUsage {
+    /// Израсходовано байт (отдача + загрузка).
+    pub used: u64,
+    /// Лимит в байтах; 0 — безлимит.
+    pub total: u64,
+    /// Окончание подписки, секунды Unix; 0 — бессрочно.
+    pub expire: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    /// Подключаться сразу после запуска приложения.
+    pub autoconnect: bool,
+    pub theme: Theme,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -40,6 +72,7 @@ pub struct Store {
     /// Не создавать TUN, а только поднять локальный прокси 127.0.0.1:2080
     /// (работает без прав администратора).
     pub proxy_only: bool,
+    pub settings: AppSettings,
 }
 
 impl Store {
@@ -117,6 +150,9 @@ impl Store {
             routing,
             selected,
             proxy_only: value["proxyOnly"].as_bool().unwrap_or(false),
+            settings: part("settings")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
         };
         store.fix_selection();
         (store, skipped)
@@ -186,6 +222,7 @@ impl Store {
                     url: url.to_string(),
                     updated_at: now(),
                     insecure,
+                    usage: None,
                 };
                 let id = sub.id.clone();
                 self.subscriptions.push(sub);
@@ -211,6 +248,38 @@ impl Store {
         self.subscriptions.retain(|s| s.id != id);
         self.take_subscription_profiles(id);
         self.fix_selection();
+    }
+
+    /// Переименовывает сервер, добавленный вручную. Имена серверов подписки
+    /// задаёт панель: при обновлении они всё равно вернулись бы.
+    pub fn rename_profile(&mut self, id: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Название не может быть пустым".into());
+        }
+        let profile = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or("Сервер не найден")?;
+        if profile.subscription_id.is_some() {
+            return Err("Серверы из подписки переименовать нельзя".into());
+        }
+        profile.name = name.chars().take(80).collect();
+        // Имя в ссылке — после «#»: обновляем, чтобы по QR-коду сервер
+        // переносился уже с новым названием.
+        if let Some((base, _)) = profile.link.as_deref().and_then(|l| l.split_once('#')) {
+            let encoded: String =
+                url::form_urlencoded::byte_serialize(profile.name.as_bytes()).collect();
+            profile.link = Some(format!("{base}#{}", encoded.replace('+', "%20")));
+        }
+        Ok(())
+    }
+
+    pub fn set_subscription_usage(&mut self, url: &str, usage: Option<SubscriptionUsage>) {
+        if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.url == url) {
+            sub.usage = usage;
+        }
     }
 
     pub fn remove_profile(&mut self, id: &str) {
@@ -323,6 +392,29 @@ mod tests {
         assert!(loaded.proxy_only);
         assert!(!path.with_extension("json.bak").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rename_only_manual_servers() {
+        let mut s = Store::default();
+        s.add_profiles(vec![link(1)]);
+        s.upsert_subscription("https://sub.example/x", None, false, vec![link(2)]);
+        let (manual, from_sub) = (s.profiles[0].id.clone(), s.profiles[1].id.clone());
+        s.rename_profile(&manual, "  Домашний  ").unwrap();
+        assert_eq!(s.profiles[0].name, "Домашний");
+        assert!(s.rename_profile(&manual, "  ").is_err());
+        assert!(s.rename_profile(&from_sub, "x").is_err());
+        // Ссылка для «Поделиться» сохраняется при импорте.
+        // Ссылка для «Поделиться» получает новое имя.
+        assert_eq!(
+            s.profiles[0].link.as_deref(),
+            Some("vless://id@h1.example:443#%D0%94%D0%BE%D0%BC%D0%B0%D1%88%D0%BD%D0%B8%D0%B9")
+        );
+        s.rename_profile(&manual, "Home DE").unwrap();
+        assert_eq!(
+            s.profiles[0].link.as_deref(),
+            Some("vless://id@h1.example:443#Home%20DE")
+        );
     }
 
     #[test]

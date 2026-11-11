@@ -212,6 +212,7 @@ pub(crate) fn spawn_error(bin: &Path, e: std::io::Error) -> String {
     }
 }
 
+/// Подсказка простыми словами к типичным ошибкам запуска ядра.
 fn privilege_hint(log: &str) -> &'static str {
     let log = log.to_lowercase();
     if log.contains("operation not permitted")
@@ -219,12 +220,21 @@ fn privilege_hint(log: &str) -> &'static str {
         || log.contains("permission denied")
     {
         if cfg!(target_os = "linux") {
-            "\n\nДля TUN нужны права: sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep <путь к sing-box>"
+            "\n\nЧто делать: для режима TUN нужны права. Выполните один раз:\nsudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep <путь к sing-box>\nили включите «Системный прокси вместо TUN» в настройках."
         } else if cfg!(windows) {
-            "\n\nДля TUN запустите приложение от имени администратора."
+            "\n\nЧто делать: запустите Tunly от имени администратора или включите «Системный прокси вместо TUN» в настройках."
         } else {
-            "\n\nДля TUN на macOS нужны права root. Включите «Системный прокси вместо TUN» на вкладке «Маршруты»."
+            "\n\nЧто делать: на macOS для TUN нужны права root. Включите «Системный прокси вместо TUN» в настройках."
         }
+    } else if log.contains("address already in use")
+        || log.contains("only one usage of each socket")
+    {
+        "\n\nЧто делать: нужный порт занят другой программой. Закройте другие VPN-клиенты и подключитесь снова."
+    } else if log.contains("wintun")
+        || log.contains("file already exists")
+        || log.contains("resource busy")
+    {
+        "\n\nЧто делать: сетевой адаптер VPN занят. Закройте другие VPN-клиенты (или перезагрузите компьютер) и подключитесь снова."
     } else {
         ""
     }

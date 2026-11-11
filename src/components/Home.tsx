@@ -1,27 +1,66 @@
-import { CSSProperties, ReactNode, useEffect, useState } from "react";
-import { api, AppState, describeServer, errorText, formatBytes, Profile, Selection, Stats } from "../api";
+import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
+import QRCode from "qrcode";
+import {
+  api,
+  AppState,
+  describeServer,
+  errorText,
+  formatBytes,
+  IpInfo,
+  Profile,
+  Selection,
+  Stats,
+  Subscription,
+  timeAgo,
+} from "../api";
 import type { Run } from "../App";
 import { badgeHue, countryOf } from "../country";
-import { BoltIcon, GaugeIcon, GlobeIcon, PowerIcon, RefreshIcon, TrashIcon } from "../icons";
+import {
+  BoltIcon,
+  ClipboardIcon,
+  CloseIcon,
+  CopyIcon,
+  EditIcon,
+  GaugeIcon,
+  GlobeIcon,
+  MoreIcon,
+  PowerIcon,
+  QrIcon,
+  RefreshIcon,
+  SearchIcon,
+  SortIcon,
+  TrashIcon,
+} from "../icons";
 
 interface Props {
   state: AppState;
   busy: boolean;
   run: Run;
+  notify: (text: string) => void;
   connectedSince: number | null;
   reconnectIfNeeded: () => Promise<void>;
   goImport: () => void;
+  onPaste: () => void;
 }
 
 // Результаты замера живут дольше компонента: экран пересоздаётся при каждой
 // смене вкладки, и без этого задержки пропадали бы и мерились заново.
 let pingCache: { key: string; pings: Record<string, number | null> } = { key: "", pings: {} };
 
-export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goImport }: Props) {
+/** С какого числа серверов показывать поиск и сортировку. */
+const TOOLS_FROM = 6;
+const SORT_KEY = "tunly-sort-by-ping";
+
+export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeeded, goImport, onPaste }: Props) {
   const profilesKey = state.profiles.map((p) => p.id).join(",");
   const [pings, setPings] = useState(pingCache.pings);
   const [pinging, setPinging] = useState(false);
   const [pingError, setPingError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [sortByPing, setSortByPing] = useState(() => localStorage.getItem(SORT_KEY) === "1");
+  /** Сервер, у которого раскрыты действия. */
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [qrFor, setQrFor] = useState<Profile | null>(null);
 
   const measure = async () => {
     setPinging(true);
@@ -44,6 +83,8 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
   }, [profilesKey]);
 
   const traffic = useTraffic(state.connected);
+  const onlySelected = state.routing.mode === "only";
+  const ip = useExternalIp(state.connected && !onlySelected, traffic?.current ?? null);
 
   const choose = (selection: Selection) =>
     run(async () => {
@@ -57,6 +98,12 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
     s.kind === state.selected.kind &&
     (s.kind === "auto" || (state.selected.kind === "profile" && state.selected.id === s.id));
 
+  const copyLink = (p: Profile) =>
+    api
+      .writeClipboard(p.link ?? "")
+      .then(() => notify("Ссылка скопирована"))
+      .catch((e) => setPingError(errorText(e)));
+
   if (state.profiles.length === 0) {
     return (
       <div className="empty">
@@ -65,11 +112,14 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
         </div>
         <h2>Добавьте первый сервер</h2>
         <p className="muted">
-          Вставьте ссылку (VLESS, Trojan, VMess, Shadowsocks, Hysteria2, TUIC, WireGuard), подписку или
-          отсканируйте QR-код.
+          Скопируйте ссылку на сервер или подписку и нажмите кнопку ниже. Можно и просто нажать Ctrl+V в этом окне.
         </p>
-        <button className="primary big" onClick={goImport}>
-          Добавить сервер
+        <button className="primary big" onClick={onPaste} disabled={busy}>
+          <ClipboardIcon size={20} />
+          Вставить из буфера
+        </button>
+        <button className="link empty-more" onClick={goImport}>
+          QR-код, файл или ввод вручную
         </button>
       </div>
     );
@@ -80,14 +130,28 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
       ? state.profiles.find((p) => state.selected.kind === "profile" && p.id === state.selected.id)
       : undefined;
 
-  const groups: { title: string; subId?: string; items: Profile[] }[] = [
-    { title: "Мои серверы", items: state.profiles.filter((p) => !p.subscriptionId) },
+  const needle = query.trim().toLowerCase();
+  const visible = (items: Profile[]) => {
+    const found = needle
+      ? items.filter((p) => `${p.name} ${describeServer(p.server)}`.toLowerCase().includes(needle))
+      : items;
+    if (!sortByPing) return found;
+    // Быстрые сверху, недоступные и неизмеренные — в конце.
+    const rank = (p: Profile) => pings[p.id] ?? Number.MAX_SAFE_INTEGER;
+    return [...found].sort((a, b) => rank(a) - rank(b));
+  };
+
+  const allGroups: { title: string; sub?: Subscription; items: Profile[] }[] = [
+    { title: "Мои серверы", items: visible(state.profiles.filter((p) => !p.subscriptionId)) },
     ...state.subscriptions.map((s) => ({
       title: s.name,
-      subId: s.id,
-      items: state.profiles.filter((p) => p.subscriptionId === s.id),
+      sub: s,
+      items: visible(state.profiles.filter((p) => p.subscriptionId === s.id)),
     })),
-  ].filter((g) => g.items.length > 0);
+  ];
+  // Пустая подписка остаётся видна — иначе её нельзя ни обновить, ни удалить.
+  const groups = allGroups.filter((g) => g.items.length > 0 || (g.sub && !needle));
+  const nothingFound = needle && groups.every((g) => g.items.length === 0);
 
   const statusText = busy ? (state.connected ? "Переключение…" : "Подключение…") : state.connected ? "Подключено" : "Не подключено";
 
@@ -116,8 +180,22 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
             <span>↑ {formatBytes(traffic.upSpeed)}/с</span>
           </div>
         )}
-        {state.proxyOnly && state.connected && (
-          <div className="chip">Системный прокси · 127.0.0.1:{state.proxyPort ?? "…"}</div>
+        {state.connected && (
+          <div className="chips-row">
+            {onlySelected ? (
+              <span className="chip" title="Режим на вкладке «Маршруты»: через VPN идут только выбранные сайты и приложения">
+                Через VPN — только выбранное
+              </span>
+            ) : ip === "loading" ? (
+              <span className="chip">Проверяю IP…</span>
+            ) : ip ? (
+              <span className="chip" title="Таким ваш адрес видят сайты">
+                Ваш IP: {ip.ip}
+                {ip.country ? ` · ${ip.country}` : ""}
+              </span>
+            ) : null}
+            {state.proxyOnly && <span className="chip">Системный прокси · порт {state.proxyPort ?? "…"}</span>}
+          </div>
         )}
       </section>
 
@@ -142,87 +220,111 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
           </>
         )}
         <div className="current-actions">
-          <button
-            className="icon-btn"
-            onClick={measure}
-            disabled={pinging}
-            title="Проверить задержку серверов"
-          >
+          <button className="icon-btn" onClick={measure} disabled={pinging} title="Проверить задержку серверов">
             <span className={pinging ? "spin" : ""}>
               <GaugeIcon size={18} />
             </span>
           </button>
-          {state.subscriptions.length > 0 && (
-            <button
-              className="icon-btn"
-              title="Обновить подписки"
-              disabled={busy}
-              onClick={() =>
-                run(async () => {
-                  const errors = await api.refreshSubscriptions();
-                  if (errors.length) throw errors.join("\n");
-                }, "Подписки обновлены")
-              }
-            >
-              <RefreshIcon size={18} />
-            </button>
-          )}
         </div>
       </section>
-      {pingError && <div className="alert error">Не удалось измерить задержку: {pingError}</div>}
+      {pingError && (
+        <div className="alert error" onClick={() => setPingError(null)}>
+          {pingError}
+        </div>
+      )}
 
-      <ul className="servers">
-        <li className={isSelected({ kind: "auto" }) ? "selected" : ""} onClick={() => !busy && choose({ kind: "auto" })}>
-          <span className="badge auto">
-            <BoltIcon size={18} />
-          </span>
-          <div className="grow">
-            <div className="name">Авто</div>
-            <div className="meta">Лучший из {state.profiles.length} · проверка каждые 3 мин</div>
-          </div>
-          <span className="radio" />
-        </li>
-      </ul>
+      {state.profiles.length >= TOOLS_FROM && (
+        <div className="list-tools">
+          <label className="search">
+            <SearchIcon size={16} />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Поиск сервера"
+              spellCheck={false}
+            />
+          </label>
+          <button
+            className={`icon-btn ${sortByPing ? "active" : ""}`}
+            title={sortByPing ? "Сортировка: сначала быстрые" : "Сортировать по задержке"}
+            aria-pressed={sortByPing}
+            onClick={() => {
+              localStorage.setItem(SORT_KEY, sortByPing ? "0" : "1");
+              setSortByPing(!sortByPing);
+            }}
+          >
+            <SortIcon size={18} />
+          </button>
+        </div>
+      )}
+
+      {!needle && (
+        <ul className="servers">
+          <li className={isSelected({ kind: "auto" }) ? "selected" : ""}>
+            <div className="row" onClick={() => !busy && choose({ kind: "auto" })}>
+              <span className="badge auto">
+                <BoltIcon size={18} />
+              </span>
+              <div className="grow">
+                <div className="name">Авто</div>
+                <div className="meta">Лучший из {state.profiles.length} · проверка каждые 3 мин</div>
+              </div>
+              <span className="radio" />
+            </div>
+          </li>
+        </ul>
+      )}
+
+      {nothingFound && <p className="muted not-found">По запросу «{query.trim()}» ничего не найдено.</p>}
 
       {groups.map((g) => (
-        <section key={g.subId ?? "manual"}>
+        <section key={g.sub?.id ?? "manual"}>
           <div className="group-title">
-            <span>{g.title}</span>
-            {g.subId && (
-              <ConfirmButton
-                className="link danger"
-                confirmLabel="Точно удалить подписку?"
-                onConfirm={() => run(() => api.deleteSubscription(g.subId!))}
-              >
-                Удалить подписку
-              </ConfirmButton>
+            <span className="grow">{g.title}</span>
+            {g.sub && (
+              <>
+                <button
+                  className="link"
+                  disabled={busy}
+                  title="Обновить подписки"
+                  onClick={() =>
+                    run(async () => {
+                      const errors = await api.refreshSubscriptions();
+                      if (errors.length) throw errors.join("\n");
+                    }, "Подписки обновлены")
+                  }
+                >
+                  <RefreshIcon size={14} />
+                  Обновить
+                </button>
+                <ConfirmButton
+                  className="link danger"
+                  confirmLabel="Точно удалить?"
+                  onConfirm={() => run(() => api.deleteSubscription(g.sub!.id))}
+                >
+                  Удалить
+                </ConfirmButton>
+              </>
             )}
           </div>
+          {g.sub && <SubscriptionInfo sub={g.sub} />}
           <ul className="servers">
-            {g.items.map((p) => {
-              const sel: Selection = { kind: "profile", id: p.id };
-              return (
-                <li key={p.id} className={isSelected(sel) ? "selected" : ""} onClick={() => !busy && choose(sel)}>
-                  <Badge name={p.name} />
-                  <div className="grow">
-                    <div className="name">{countryOf(p.name).label}</div>
-                    <div className="meta">{describeServer(p.server)}</div>
-                  </div>
-                  <Ping value={pings[p.id]} pending={pinging && !(p.id in pings)} />
-                  {!p.subscriptionId && (
-                    <ConfirmButton
-                      className="icon-btn ghost danger"
-                      title="Удалить"
-                      confirmLabel="Удалить?"
-                      onConfirm={() => run(() => api.deleteProfile(p.id))}
-                    >
-                      <TrashIcon size={16} />
-                    </ConfirmButton>
-                  )}
-                  <span className="radio" />
-                </li>
-              );
-            })}
+            {g.items.map((p) => (
+              <ServerRow
+                key={p.id}
+                profile={p}
+                selected={isSelected({ kind: "profile", id: p.id })}
+                open={openId === p.id}
+                ping={<Ping value={pings[p.id]} pending={pinging && !(p.id in pings)} />}
+                onSelect={() => !busy && choose({ kind: "profile", id: p.id })}
+                onToggle={() => setOpenId(openId === p.id ? null : p.id)}
+                onRename={(name) => run(() => api.renameProfile(p.id, name))}
+                onCopy={() => copyLink(p)}
+                onQr={() => setQrFor(p)}
+                onDelete={() => run(() => api.deleteProfile(p.id))}
+              />
+            ))}
           </ul>
         </section>
       ))}
@@ -230,7 +332,180 @@ export function Home({ state, busy, run, connectedSince, reconnectIfNeeded, goIm
       <footer className="credits">
         Tunly {__APP_VERSION__} · Разработано Sponjik, Wdloona и Claude
       </footer>
+
+      {qrFor && <QrModal profile={qrFor} onCopy={() => copyLink(qrFor)} onClose={() => setQrFor(null)} />}
     </>
+  );
+}
+
+function ServerRow(props: {
+  profile: Profile;
+  selected: boolean;
+  open: boolean;
+  ping: ReactNode;
+  onSelect: () => void;
+  onToggle: () => void;
+  onRename: (name: string) => void;
+  onCopy: () => void;
+  onQr: () => void;
+  onDelete: () => void;
+}) {
+  const { profile: p } = props;
+  const manual = !p.subscriptionId;
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(p.name);
+
+  const saveName = () => {
+    setEditing(false);
+    if (name.trim() && name.trim() !== p.name) props.onRename(name);
+    else setName(p.name);
+  };
+
+  return (
+    <li className={`${props.selected ? "selected" : ""} ${props.open ? "open" : ""}`}>
+      <div className="row" onClick={editing ? undefined : props.onSelect}>
+        <Badge name={p.name} />
+        <div className="grow">
+          {editing ? (
+            <input
+              className="rename"
+              value={name}
+              autoFocus
+              maxLength={80}
+              onChange={(e) => setName(e.target.value)}
+              onBlur={saveName}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") saveName();
+                if (e.key === "Escape") {
+                  setName(p.name);
+                  setEditing(false);
+                }
+              }}
+              onClick={(e) => e.stopPropagation()}
+            />
+          ) : (
+            <div className="name">{countryOf(p.name).label}</div>
+          )}
+          <div className="meta">{describeServer(p.server)}</div>
+        </div>
+        {props.ping}
+        <button
+          className="icon-btn ghost more"
+          title="Действия"
+          aria-expanded={props.open}
+          onClick={(e) => {
+            e.stopPropagation();
+            props.onToggle();
+          }}
+        >
+          <MoreIcon size={18} />
+        </button>
+        <span className="radio" />
+      </div>
+      {props.open && (
+        <div className="row-actions">
+          {manual && (
+            <button onClick={() => setEditing(true)}>
+              <EditIcon size={15} />
+              Переименовать
+            </button>
+          )}
+          {p.link && (
+            <>
+              <button onClick={props.onCopy}>
+                <CopyIcon size={15} />
+                Ссылка
+              </button>
+              <button onClick={props.onQr}>
+                <QrIcon size={15} />
+                QR-код
+              </button>
+            </>
+          )}
+          {manual && (
+            <ConfirmButton className="danger" confirmLabel="Точно удалить?" onConfirm={props.onDelete}>
+              <TrashIcon size={15} />
+              Удалить
+            </ConfirmButton>
+          )}
+          {!manual && !p.link && <span className="muted small">Сервер из подписки — управляется панелью.</span>}
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** Остаток трафика, срок действия и время обновления подписки. */
+function SubscriptionInfo({ sub }: { sub: Subscription }) {
+  const u = sub.usage;
+  const parts: string[] = [];
+  let level = "";
+  let percent: number | null = null;
+  if (u) {
+    if (u.total > 0) {
+      percent = Math.min(100, (u.used / u.total) * 100);
+      parts.push(`${formatBytes(u.used)} из ${formatBytes(u.total)}`);
+      if (percent >= 90) level = "bad";
+      else if (percent >= 75) level = "ok";
+    } else if (u.used > 0) {
+      parts.push(`${formatBytes(u.used)} · без лимита`);
+    }
+    if (u.expire > 0) {
+      const days = Math.ceil((u.expire - Date.now() / 1000) / 86400);
+      const date = new Date(u.expire * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
+      if (days <= 0) {
+        parts.push("срок истёк");
+        level = "bad";
+      } else {
+        parts.push(`до ${date}`);
+        if (days <= 3) level = "bad";
+        else if (days <= 7 && !level) level = "ok";
+      }
+    }
+  }
+  parts.push(`обновлено ${timeAgo(sub.updatedAt)}`);
+  return (
+    <div className={`sub-info ${level}`}>
+      {percent !== null && (
+        <div className="meter" role="progressbar" aria-valuenow={Math.round(percent)} aria-valuemin={0} aria-valuemax={100}>
+          <i style={{ width: `${percent}%` }} />
+        </div>
+      )}
+      <span>{parts.join(" · ")}</span>
+    </div>
+  );
+}
+
+function QrModal({ profile, onCopy, onClose }: { profile: Profile; onCopy: () => void; onClose: () => void }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    QRCode.toDataURL(profile.link ?? "", { margin: 2, width: 520, errorCorrectionLevel: "M" })
+      .then(setSrc)
+      .catch(() => setError(true));
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [profile.link]);
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal card" role="dialog" aria-label="QR-код сервера" onClick={(e) => e.stopPropagation()}>
+        <button className="icon-btn ghost modal-close" onClick={onClose} title="Закрыть">
+          <CloseIcon size={18} />
+        </button>
+        <div className="modal-title">{countryOf(profile.name).label}</div>
+        <p className="muted small">Отсканируйте в VPN-приложении на телефоне, чтобы добавить этот сервер.</p>
+        {error ? (
+          <div className="alert error">Ссылка слишком длинная для QR-кода — скопируйте её текстом.</div>
+        ) : (
+          src && <img className="qr" src={src} alt="QR-код со ссылкой на сервер" />
+        )}
+        <button onClick={onCopy}>
+          <CopyIcon size={16} />
+          Скопировать ссылку
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -325,6 +600,30 @@ function useTraffic(connected: boolean): Traffic | null {
     };
   }, [connected]);
   return traffic;
+}
+
+/**
+ * Внешний IP после подключения — видно, что VPN действительно работает.
+ * Перепроверяется, когда «Авто» переключается на другой сервер.
+ */
+function useExternalIp(enabled: boolean, server: string | null): IpInfo | "loading" | null {
+  const [ip, setIp] = useState<IpInfo | "loading" | null>(null);
+  const request = useRef(0);
+  useEffect(() => {
+    if (!enabled) {
+      setIp(null);
+      return;
+    }
+    const id = ++request.current;
+    setIp((prev) => prev ?? "loading");
+    // Небольшая пауза: сразу после запуска туннель ещё поднимается.
+    const timer = window.setTimeout(async () => {
+      const info = await api.externalIp().catch(() => null);
+      if (request.current === id) setIp(info);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [enabled, server]);
+  return ip;
 }
 
 function autoTitle(state: AppState, current: string | null | undefined): string {

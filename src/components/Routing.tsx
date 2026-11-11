@@ -178,24 +178,6 @@ export function Routing({ state, busy, run, reconnectIfNeeded }: Props) {
         onChange={edit(setApps)}
       />
 
-      <label className="switch card">
-        <input
-          type="checkbox"
-          checked={state.proxyOnly}
-          onChange={(e) => run(async () => {
-            await api.setProxyOnly(e.target.checked);
-            await reconnectIfNeeded();
-          })}
-        />
-        <span>
-          Системный прокси вместо TUN
-          <span className="muted small">
-            {" "}— не требует прав администратора. Браузеры и большинство программ пойдут через VPN, но игры и
-            некоторые приложения, игнорирующие системный прокси, — нет.
-          </span>
-        </span>
-      </label>
-
       {rejected.length > 0 && (
         <div className="alert warn">
           <b>Эти строки не сохранены — исправьте их:</b>

@@ -24,14 +24,39 @@ export interface Profile {
   id: string;
   name: string;
   subscriptionId?: string;
+  /** Ссылка, из которой сервер импортирован (для «Поделиться»). */
+  link?: string;
   server: Server;
+}
+
+export interface SubscriptionUsage {
+  /** Израсходовано байт. */
+  used: number;
+  /** Лимит в байтах; 0 — безлимит. */
+  total: number;
+  /** Окончание подписки, секунды Unix; 0 — бессрочно. */
+  expire: number;
+}
+
+export type Theme = "system" | "light" | "dark";
+
+export interface AppSettings {
+  autoconnect: boolean;
+  theme: Theme;
+}
+
+export interface IpInfo {
+  ip: string;
+  country: string | null;
 }
 
 export interface Subscription {
   id: string;
   name: string;
   url: string;
+  /** Секунды Unix. */
   updatedAt: number;
+  usage?: SubscriptionUsage;
 }
 
 export type SplitMode = "bypass" | "only";
@@ -56,6 +81,9 @@ export interface AppState {
   selected: Selection;
   proxyOnly: boolean;
   connected: boolean;
+  settings: AppSettings;
+  /** Запускается ли Tunly при входе в систему. */
+  autostart: boolean;
 }
 
 export interface ImportReport {
@@ -78,6 +106,13 @@ export const api = {
   disconnect: () => invoke<void>("disconnect"),
   getLogs: () => invoke<string[]>("get_logs"),
   stats: () => invoke<Stats | null>("stats"),
+  setSettings: (settings: AppSettings) => invoke<void>("set_settings", { settings }),
+  setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
+  renameProfile: (id: string, name: string) => invoke<void>("rename_profile", { id, name }),
+  readClipboard: () => invoke<string>("read_clipboard"),
+  writeClipboard: (text: string) => invoke<void>("write_clipboard", { text }),
+  takeStartupNotice: () => invoke<string | null>("take_startup_notice"),
+  externalIp: () => invoke<IpInfo | null>("external_ip"),
 };
 
 /** Префикс ошибки «сертификат сервера подписки не прошёл проверку» (см. net.rs). */
@@ -116,4 +151,24 @@ export function formatBytes(n: number): string {
     i++;
   }
   return `${n.toLocaleString("ru-RU", { maximumFractionDigits: n < 10 && i > 0 ? 1 : 0 })} ${units[i]}`;
+}
+
+/** Похоже ли содержимое буфера на то, что можно импортировать. */
+export function looksImportable(text: string): boolean {
+  const t = text.trim();
+  if (!t || t.length > 200_000) return false;
+  if (t.includes("[Interface]")) return true;
+  if (/^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|wireguard|wg):\/\//im.test(t)) return true;
+  // Одиночная ссылка http(s) — подписка.
+  return /^https?:\/\/\S+$/i.test(t);
+}
+
+/** «5 минут назад», «2 дня назад». */
+export function timeAgo(unixSeconds: number): string {
+  const diff = Math.max(0, Date.now() / 1000 - unixSeconds);
+  const rtf = new Intl.RelativeTimeFormat("ru", { numeric: "auto" });
+  if (diff < 90) return "только что";
+  if (diff < 3600) return rtf.format(-Math.round(diff / 60), "minute");
+  if (diff < 86400) return rtf.format(-Math.round(diff / 3600), "hour");
+  return rtf.format(-Math.round(diff / 86400), "day");
 }

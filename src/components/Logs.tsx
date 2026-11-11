@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
+import { CopyIcon } from "../icons";
 
 const MAX_LINES = 500;
 
-export function Logs() {
+/** Сообщения sing-box. Нужен для разбора проблем: журнал можно скопировать и отправить. */
+export function Logs({ notify }: { notify: (text: string) => void }) {
   const [lines, setLines] = useState<string[]>([]);
-  const bottom = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
     api.getLogs().then(setLines);
@@ -16,23 +18,27 @@ export function Logs() {
     };
   }, []);
 
-  useEffect(() => bottom.current?.scrollIntoView({ block: "end" }), [lines]);
+  // Прокручиваем сам журнал, а не страницу настроек.
+  useEffect(() => {
+    if (box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [lines]);
 
+  if (lines.length === 0) {
+    return <p className="muted small">Журнал пуст. Сообщения появятся после подключения.</p>;
+  }
   return (
     <div className="logs">
-      <h2 className="page-title">Журнал</h2>
-      {lines.length === 0 ? (
-        <p className="muted">Журнал пуст. Здесь появятся сообщения sing-box после подключения.</p>
-      ) : (
-        <pre>
-          {lines.map((l, i) => (
-            <div key={i} className={/ERROR|FATAL/.test(l) ? "err" : /WARN/.test(l) ? "warn" : ""}>
-              {l}
-            </div>
-          ))}
-        </pre>
-      )}
-      <div ref={bottom} />
+      <button onClick={() => api.writeClipboard(lines.join("\n")).then(() => notify("Журнал скопирован"))}>
+        <CopyIcon size={16} />
+        Скопировать журнал
+      </button>
+      <pre ref={box}>
+        {lines.map((l, i) => (
+          <div key={i} className={/ERROR|FATAL/.test(l) ? "err" : /WARN/.test(l) ? "warn" : ""}>
+            {l}
+          </div>
+        ))}
+      </pre>
     </div>
   );
 }
