@@ -153,12 +153,20 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
   const groups = allGroups.filter((g) => g.items.length > 0 || (g.sub && !needle));
   const nothingFound = needle && groups.every((g) => g.items.length === 0);
 
-  const statusText = busy ? (state.connected ? "Переключение…" : "Подключение…") : state.connected ? "Подключено" : "Не подключено";
+  const statusText = busy
+    ? state.connected
+      ? "Переключение…"
+      : "Подключение…"
+    : state.connected
+      ? "Подключено"
+      : state.blocked
+        ? "Интернет заблокирован"
+        : "Не подключено";
 
   return (
     <>
       <section className="hero">
-        <div className={`power-wrap ${state.connected ? "on" : ""} ${busy ? "busy" : ""}`}>
+        <div className={`power-wrap ${state.connected ? "on" : ""} ${state.blocked ? "blocked" : ""} ${busy ? "busy" : ""}`}>
           <span className="ring r1" />
           <span className="ring r2" />
           <button
@@ -172,8 +180,19 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
         </div>
         <div className="status">{statusText}</div>
         <div className="status-sub">
-          {state.connected && connectedSince ? <Timer since={connectedSince} /> : "Нажмите, чтобы подключиться"}
+          {state.connected && connectedSince ? (
+            <Timer since={connectedSince} />
+          ) : state.blocked ? (
+            "VPN отключился. Kill switch закрыл доступ в интернет."
+          ) : (
+            "Нажмите, чтобы подключиться"
+          )}
         </div>
+        {state.blocked && (
+          <button className="unblock" disabled={busy} onClick={() => run(() => api.disconnect())}>
+            Разблокировать интернет
+          </button>
+        )}
         {state.connected && traffic && (
           <div className="traffic" title={`Всего: ↓ ${formatBytes(traffic.download)} · ↑ ${formatBytes(traffic.upload)}`}>
             <span>↓ {formatBytes(traffic.downSpeed)}/с</span>

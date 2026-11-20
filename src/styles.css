@@ -472,3 +472,22 @@ button.link.armed { color: var(--danger); font-weight: 700; }
 .about { display: flex; align-items: center; gap: 14px; padding: 14px; }
 .about img { border-radius: 10px; }
 .about .title { font-weight: 700; }
+
+/* ---------- kill switch ---------- */
+
+.pill.blocked { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); border-color: transparent; }
+.app.is-blocked .backdrop {
+  background:
+    radial-gradient(420px 320px at 15% -5%, rgba(225, 29, 72, 0.18), transparent 70%),
+    radial-gradient(380px 300px at 100% 20%, rgba(245, 158, 11, 0.12), transparent 70%);
+}
+.power-wrap.blocked .ring { border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.power-wrap.blocked .power { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.status-sub { max-width: 320px; }
+button.unblock {
+  margin-top: 12px; color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface-solid));
+}
+.switch.disabled { opacity: .55; cursor: default; }
+.switch.disabled input { cursor: default; }

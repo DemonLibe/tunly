@@ -60,8 +60,13 @@ export default function App() {
       listen<number>("core-reconnecting", (e) =>
         show({ kind: "info", text: `Соединение прервалось — переподключаюсь (попытка ${e.payload} из 3)…` }),
       ),
-      listen("core-failed", () =>
-        show({ kind: "error", text: "Не удалось восстановить соединение. Подробности — в журнале (Настройки)." }),
+      listen<boolean>("core-failed", (e) =>
+        show({
+          kind: "error",
+          text: e.payload
+            ? "Не удалось восстановить соединение. Интернет заблокирован (kill switch): нажмите кнопку, чтобы подключиться снова, или «Разблокировать интернет»."
+            : "Не удалось восстановить соединение. Подробности — в журнале (Настройки).",
+        }),
       ),
       listen<string>("notice", (e) => show({ kind: "error", text: e.payload })),
     ];
@@ -145,7 +150,7 @@ export default function App() {
   if (!state) return <div className="splash" />;
 
   return (
-    <div className={`app ${state.connected ? "is-on" : ""}`}>
+    <div className={`app ${state.connected ? "is-on" : ""} ${state.blocked ? "is-blocked" : ""}`}>
       <div className="backdrop" aria-hidden />
 
       <header className="header">
@@ -153,9 +158,9 @@ export default function App() {
           <img src="/logo.svg" alt="" width={26} height={26} />
           Tunly
         </div>
-        <div className={`pill ${state.connected ? "on" : ""}`}>
+        <div className={`pill ${state.connected ? "on" : ""} ${state.blocked ? "blocked" : ""}`}>
           <span className="pill-dot" />
-          {state.connected ? "Защищено" : "Отключено"}
+          {state.connected ? "Защищено" : state.blocked ? "Заблокировано" : "Отключено"}
         </div>
       </header>
 

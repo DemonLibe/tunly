@@ -11,6 +11,39 @@ pub struct FetchedSubscription {
     pub title: Option<String>,
     pub body: String,
     pub usage: Option<SubscriptionUsage>,
+    /// Почему провайдер не выдал серверы, если он сообщил это заголовками.
+    pub denial: Option<String>,
+}
+
+/// Причина отказа из служебных заголовков ответа (Remnawave и совместимые).
+fn denial_reason(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+    };
+    let yes = |name: &str| get(name).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if yes("x-hwid-max-devices-reached") {
+        return Some(
+            "достигнут лимит устройств подписки. Удалите лишнее устройство в личном кабинете \
+             или боте провайдера и обновите подписку."
+                .into(),
+        );
+    }
+    if yes("x-hwid-not-supported") {
+        return Some("провайдер не принял идентификатор устройства от этого приложения.".into());
+    }
+    match get("x-device-error") {
+        Some("unknown_not_allowed") => Some(
+            "провайдер разрешает подключение только из приложений своего списка, и Tunly в нём нет. \
+             Попросите поддержку провайдера добавить Tunly или возьмите в личном кабинете \
+             отдельные ссылки на серверы (vless://…) — их можно вставить напрямую."
+                .into(),
+        ),
+        Some(code) if !code.is_empty() => Some(format!("провайдер отклонил устройство (код «{code}»).")),
+        _ => None,
+    }
 }
 
 /// `upload=123; download=456; total=1000; expire=1767225600`
@@ -40,14 +73,33 @@ pub const UNTRUSTED_CERT: &str = "untrusted-certificate:";
 /// `insecure` — не проверять TLS-сертификат. Панели вроде 3x-ui часто отдают
 /// подписку по `https://IP:порт` с самоподписанным сертификатом или
 /// сертификатом на домен; пользователь соглашается на это явно.
-pub async fn fetch_subscription(url: &str, insecure: bool) -> Result<FetchedSubscription, String> {
+/// `device_id` передаётся как `x-hwid` вместе с типом системы: провайдеры с
+/// лимитом устройств (Remnawave и др.) без этого не выдают серверы.
+pub async fn fetch_subscription(
+    url: &str,
+    insecure: bool,
+    device_id: &str,
+) -> Result<FetchedSubscription, String> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("Tunly/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(20))
         .danger_accept_invalid_certs(insecure)
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client.get(url).send().await.map_err(|e| {
+    let os = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    };
+    let mut request = client
+        .get(url)
+        .header("x-device-os", os)
+        .header("x-device-model", "Desktop");
+    if !device_id.is_empty() {
+        request = request.header("x-hwid", device_id);
+    }
+    let resp = request.send().await.map_err(|e| {
         let detail = error_chain(&e);
         if e.is_timeout() {
             "Сервер подписки не ответил за 20 секунд".to_string()
@@ -72,6 +124,7 @@ pub async fn fetch_subscription(url: &str, insecure: bool) -> Result<FetchedSubs
         })
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
+    let denial = denial_reason(resp.headers());
     let usage = resp
         .headers()
         .get("subscription-userinfo")
@@ -81,7 +134,12 @@ pub async fn fetch_subscription(url: &str, insecure: bool) -> Result<FetchedSubs
         .text()
         .await
         .map_err(|e| format!("Не удалось прочитать подписку: {}", error_chain(&e)))?;
-    Ok(FetchedSubscription { title, body, usage })
+    Ok(FetchedSubscription {
+        title,
+        body,
+        usage,
+        denial,
+    })
 }
 
 /// reqwest печатает только верхний уровень («error sending request»),
@@ -176,6 +234,19 @@ async fn download_list(client: &reqwest::Client, f: &RuleSetFile) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_denial_headers() {
+        let mut h = reqwest::header::HeaderMap::new();
+        assert!(denial_reason(&h).is_none());
+        h.insert("x-device-error", "unknown_not_allowed".parse().unwrap());
+        assert!(denial_reason(&h)
+            .unwrap()
+            .contains("только из приложений своего списка"));
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-hwid-max-devices-reached", "true".parse().unwrap());
+        assert!(denial_reason(&h).unwrap().contains("лимит устройств"));
+    }
 
     #[test]
     fn userinfo_header() {

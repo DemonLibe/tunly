@@ -41,6 +41,10 @@ struct AppCtx {
     start_lock: tokio::sync::Mutex<()>,
     /// Ошибка автоподключения при запуске: интерфейс забирает её, когда загрузится.
     startup_notice: Mutex<Option<String>>,
+    /// Работает kill switch: VPN оборвался, и трафик заблокирован.
+    blocked: AtomicBool,
+    /// В системе нет IPv6 — TUN строится без него (выясняется при первой ошибке).
+    no_ipv6: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -96,6 +100,8 @@ struct StateView {
     settings: AppSettings,
     /// Запускается ли Tunly при входе в систему.
     autostart: bool,
+    /// Kill switch сработал: VPN отключился, интернет заблокирован.
+    blocked: bool,
 }
 
 #[derive(Serialize)]
@@ -106,7 +112,9 @@ struct ImportReport {
 
 #[tauri::command]
 async fn get_state(app: AppHandle, ctx: State<'_, AppCtx>) -> Result<StateView, String> {
-    let connected = ctx.core.is_running().await;
+    // Во время блокировки ядро тоже работает, но это не подключение.
+    let blocked = ctx.blocked.load(Ordering::SeqCst) && ctx.core.is_running().await;
+    let connected = !blocked && ctx.core.is_running().await;
     let s = ctx.store.lock().unwrap().clone();
     Ok(StateView {
         profiles: s.profiles,
@@ -123,6 +131,7 @@ async fn get_state(app: AppHandle, ctx: State<'_, AppCtx>) -> Result<StateView, 
             .and_then(|s| s.proxy_port),
         settings: s.settings,
         autostart: autostart::is_enabled(&app),
+        blocked,
     })
 }
 
@@ -234,8 +243,10 @@ async fn import_text(
 
     if is_subscription_url {
         let insecure = insecure.unwrap_or(false);
-        let fetched = net::fetch_subscription(text, insecure).await?;
+        let device_id = ctx.store.lock().unwrap().device_id.clone();
+        let fetched = net::fetch_subscription(text, insecure, &device_id).await?;
         let (profiles, errors) = parse_import(&fetched.body);
+        let profiles = real_servers(profiles, fetched.denial.as_deref())?;
         if profiles.is_empty() {
             return Err(no_servers_error(&errors));
         }
@@ -283,16 +294,22 @@ async fn refresh_subs(
     if subs.is_empty() {
         return Ok(vec![]);
     }
+    let device_id = ctx.store.lock().unwrap().device_id.clone();
     let results = futures::future::join_all(
         subs.iter()
-            .map(|(u, insecure)| net::fetch_subscription(u, *insecure)),
+            .map(|(u, insecure)| net::fetch_subscription(u, *insecure, &device_id)),
     )
     .await;
 
     let mut errors = Vec::new();
     ctx.update(|store| {
         for ((url, insecure), result) in subs.iter().zip(results) {
-            match result.map(|f| (f.title, f.usage, parse_import(&f.body).0)) {
+            // Отказ провайдера (одни заглушки) не должен стирать рабочие серверы.
+            let parsed = result.and_then(|f| {
+                let profiles = real_servers(parse_import(&f.body).0, f.denial.as_deref())?;
+                Ok((f.title, f.usage, profiles))
+            });
+            match parsed {
                 Ok((title, usage, profiles)) if !profiles.is_empty() => {
                     store.upsert_subscription(url, title, *insecure, profiles);
                     store.set_subscription_usage(url, usage);
@@ -399,11 +416,66 @@ async fn vpn_off(app: &AppHandle) {
     let _guard = ctx.start_lock.lock().await;
     ctx.core.stop().await;
     ctx.end_session();
+    // Отключение вручную снимает и блокировку kill switch.
+    ctx.blocked.store(false, Ordering::SeqCst);
     set_connected(app, false);
+}
+
+/// Kill switch: поднимает «блокирующее» ядро вместо упавшего VPN. Вызывается
+/// под `start_lock`. Возвращает, включилась ли блокировка.
+async fn engage_killswitch(app: &AppHandle) -> bool {
+    let ctx = app.state::<AppCtx>();
+    let config = {
+        let store = ctx.store.lock().unwrap();
+        // В режиме системного прокси блокировать нечем: TUN не используется.
+        if !store.settings.kill_switch || store.proxy_only {
+            return false;
+        }
+        let Ok(targets) = store.connect_targets() else {
+            return false;
+        };
+        let opts = BuildOptions {
+            ipv6: !ctx.no_ipv6.load(Ordering::SeqCst),
+            ..Default::default()
+        };
+        singbox::build_config(&targets, &store.routing, &opts)
+            .ok()
+            .map(singbox::to_killswitch)
+    };
+    let Some(config) = config else {
+        return false;
+    };
+    let path = ctx.workdir.join("killswitch.json");
+    if std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).is_err() {
+        return false;
+    }
+    let handle = app.clone();
+    let sink: engine::EventSink = Arc::new(move |event| match event {
+        CoreEvent::Log(line) => {
+            let _ = handle.emit("core-log", line);
+        }
+        // Блокирующее ядро само завершилось — блокировки больше нет.
+        CoreEvent::Exited => {
+            handle
+                .state::<AppCtx>()
+                .blocked
+                .store(false, Ordering::SeqCst);
+            set_connected(&handle, false);
+        }
+    });
+    let engaged = ctx
+        .core
+        .start(&Core::binary(), &path, &ctx.workdir, sink)
+        .await
+        .is_ok();
+    ctx.blocked.store(engaged, Ordering::SeqCst);
+    set_connected(app, false);
+    engaged
 }
 
 /// Сообщает интерфейсу и трею, подключён ли VPN.
 fn set_connected(app: &AppHandle, connected: bool) {
+    let blocked = app.state::<AppCtx>().blocked.load(Ordering::SeqCst);
     let _ = app.emit("core-state", connected);
     if let Some(tray) = app.try_state::<TrayItems>() {
         let _ = tray.toggle.set_text(if connected {
@@ -411,6 +483,7 @@ fn set_connected(app: &AppHandle, connected: bool) {
         } else {
             "Подключить VPN"
         });
+        let _ = tray.unblock.set_enabled(blocked);
         if let Some(icon) = app.tray_by_id("main") {
             let png: &[u8] = if connected {
                 include_bytes!("../icons/tray-on.png")
@@ -422,6 +495,8 @@ fn set_connected(app: &AppHandle, connected: bool) {
             }
             let _ = icon.set_tooltip(Some(if connected {
                 "Tunly — защищено"
+            } else if blocked {
+                "Tunly — интернет заблокирован (kill switch)"
             } else {
                 "Tunly — отключено"
             }));
@@ -431,6 +506,7 @@ fn set_connected(app: &AppHandle, connected: bool) {
 
 struct TrayItems {
     toggle: MenuItem<tauri::Wry>,
+    unblock: MenuItem<tauri::Wry>,
 }
 
 fn show_window(app: &AppHandle) {
@@ -443,11 +519,24 @@ fn show_window(app: &AppHandle) {
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app, "toggle", "Подключить VPN", true, None::<&str>)?;
+    let unblock = MenuItem::with_id(
+        app,
+        "unblock",
+        "Разблокировать интернет",
+        false,
+        None::<&str>,
+    )?;
     let show = MenuItem::with_id(app, "show", "Открыть Tunly", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&toggle, &show, &PredefinedMenuItem::separator(app)?, &quit],
+        &[
+            &toggle,
+            &unblock,
+            &show,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
     )?;
     TrayIconBuilder::with_id("main")
         .icon(tauri::image::Image::from_bytes(include_bytes!(
@@ -460,14 +549,21 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "toggle" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let running = app.state::<AppCtx>().core.is_running().await;
-                    if running {
+                    let ctx = app.state::<AppCtx>();
+                    // При блокировке kill switch ядро работает, но VPN — нет.
+                    let connected =
+                        ctx.core.is_running().await && !ctx.blocked.load(Ordering::SeqCst);
+                    if connected {
                         vpn_off(&app).await;
                     } else if let Err(e) = vpn_on(&app).await {
                         show_window(&app);
                         let _ = app.emit("notice", e);
                     }
                 });
+            }
+            "unblock" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move { vpn_off(&app).await });
             }
             "show" => show_window(app),
             "quit" => app.exit(0),
@@ -484,7 +580,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    app.manage(TrayItems { toggle });
+    app.manage(TrayItems { toggle, unblock });
     Ok(())
 }
 
@@ -533,40 +629,7 @@ async fn start_vpn_inner(app: &AppHandle) -> Result<(), String> {
     let secret = uuid::Uuid::new_v4().to_string();
     // Свободный порт вместо фиксированного: 2080 занят у NekoRay/Throne.
     let mixed_port = probe::free_port()?;
-    let (config, tags, proxy_port) = {
-        let store = ctx.store.lock().unwrap();
-        let targets = store.connect_targets()?;
-        let opts = BuildOptions {
-            tun: !store.proxy_only,
-            mixed_port,
-            controller: Some((controller.clone(), secret.clone())),
-        };
-        let proxy_port = store.proxy_only.then_some(mixed_port);
-        let tags: Vec<(String, String)> = if let [single] = targets.as_slice() {
-            vec![(singbox::PROXY.to_string(), single.id.clone())]
-        } else {
-            targets
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (singbox::server_tag(i), p.id.clone()))
-                .collect()
-        };
-        let mut routing = store.routing.clone();
-        if skip_iplist {
-            routing.iplist_groups.clear();
-        }
-        if skip_ru {
-            routing.direct_ru = false;
-        }
-        (
-            singbox::build_config(&targets, &routing, &opts)?,
-            tags,
-            proxy_port,
-        )
-    };
     let config_path = ctx.workdir.join("config.json");
-    std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap())
-        .map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
 
     let handle = app.clone();
     let sink: engine::EventSink = Arc::new(move |event| match event {
@@ -578,17 +641,76 @@ async fn start_vpn_inner(app: &AppHandle) -> Result<(), String> {
             tauri::async_runtime::spawn(async move { reconnect(handle).await });
         }
     });
-    // Core::start сначала останавливает прежнее ядро; если новое не
-    // поднялось, VPN выключен — сообщаем об этом трею и интерфейсу.
-    if let Err(e) = ctx
-        .core
-        .start(&Core::binary(), &config_path, &ctx.workdir, sink)
-        .await
-    {
-        ctx.end_session();
-        set_connected(app, false);
-        return Err(e);
-    }
+
+    // Сначала с IPv6; если в системе его нет — один повтор без него.
+    let mut ipv6 = !ctx.no_ipv6.load(Ordering::SeqCst);
+    let (tags, proxy_port) = loop {
+        let (config, tags, proxy_port) = {
+            let store = ctx.store.lock().unwrap();
+            let targets = store.connect_targets()?;
+            let opts = BuildOptions {
+                tun: !store.proxy_only,
+                mixed_port,
+                controller: Some((controller.clone(), secret.clone())),
+                ipv6,
+            };
+            let proxy_port = store.proxy_only.then_some(mixed_port);
+            let tags: Vec<(String, String)> = if let [single] = targets.as_slice() {
+                vec![(singbox::PROXY.to_string(), single.id.clone())]
+            } else {
+                targets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (singbox::server_tag(i), p.id.clone()))
+                    .collect()
+            };
+            let mut routing = store.routing.clone();
+            if skip_iplist {
+                routing.iplist_groups.clear();
+            }
+            if skip_ru {
+                routing.direct_ru = false;
+            }
+            (
+                singbox::build_config(&targets, &routing, &opts)?,
+                tags,
+                proxy_port,
+            )
+        };
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap())
+            .map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
+
+        // Core::start сначала останавливает прежнее ядро; если новое не
+        // поднялось, VPN выключен — сообщаем об этом трею и интерфейсу.
+        match ctx
+            .core
+            .start(&Core::binary(), &config_path, &ctx.workdir, sink.clone())
+            .await
+        {
+            Ok(()) => break (tags, proxy_port),
+            Err(e) if ipv6 && proxy_port.is_none() && ipv6_unsupported(&e) => {
+                ctx.no_ipv6.store(true, Ordering::SeqCst);
+                ipv6 = false;
+            }
+            Err(e) => {
+                // Конфигурация не прошла проверку — прежнее ядро (VPN или
+                // блокировка) не тронуто и продолжает работать.
+                if ctx.core.is_running().await {
+                    return Err(e);
+                }
+                ctx.end_session();
+                // Прежнее ядро остановлено. Если это была блокировка kill
+                // switch — возвращаем её, иначе трафик пошёл бы напрямую.
+                if ctx.blocked.load(Ordering::SeqCst) {
+                    engage_killswitch(app).await;
+                } else {
+                    set_connected(app, false);
+                }
+                return Err(e);
+            }
+        }
+    };
+    ctx.blocked.store(false, Ordering::SeqCst);
     // Прежнее ядро остановлено — его системный прокси новое переписало сами.
     *ctx.session.lock().unwrap() = Some(Session {
         controller,
@@ -599,6 +721,12 @@ async fn start_vpn_inner(app: &AppHandle) -> Result<(), String> {
     });
     set_connected(app, true);
     Ok(())
+}
+
+/// TUN не создаётся, потому что в системе нет IPv6.
+fn ipv6_unsupported(error: &str) -> bool {
+    let e = error.to_lowercase();
+    e.contains("address family not supported") || e.contains("operation not supported")
 }
 
 /// Ядро завершилось само (сбой, смена сети, сон компьютера) — поднимаем его
@@ -616,6 +744,16 @@ async fn reconnect(app: AppHandle) {
     // Долгая сессия — это не «падает при старте», счёт попыток заново.
     if lasted.is_some_and(|d| d > Duration::from_secs(60)) {
         ctx.reconnect_attempts.store(0, Ordering::SeqCst);
+    }
+    // Сразу закрываем трафик, пока идут попытки переподключения.
+    {
+        let _guard = ctx.start_lock.lock().await;
+        if ctx.wanted.load(Ordering::SeqCst) && engage_killswitch(&app).await {
+            let _ = app.emit(
+                "core-log",
+                "Kill switch: VPN отключился, интернет заблокирован.",
+            );
+        }
     }
     while ctx.wanted.load(Ordering::SeqCst) {
         let attempt = ctx.reconnect_attempts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -637,7 +775,7 @@ async fn reconnect(app: AppHandle) {
     // Сюда попадаем и когда пользователь сам отключился во время попыток —
     // тогда о сбое не сообщаем.
     if ctx.wanted.swap(false, Ordering::SeqCst) {
-        let _ = app.emit("core-failed", ());
+        let _ = app.emit("core-failed", ctx.blocked.load(Ordering::SeqCst));
         set_connected(&app, false);
     }
 }
@@ -710,6 +848,26 @@ fn get_logs(ctx: State<'_, AppCtx>) -> Vec<String> {
     ctx.core.recent_logs(500)
 }
 
+/// Отбрасывает серверы-заглушки, которыми панели передают сообщения. Если
+/// кроме них ничего нет — это отказ провайдера: возвращаем его текст.
+fn real_servers(profiles: Vec<Profile>, denial: Option<&str>) -> Result<Vec<Profile>, String> {
+    let (stubs, real): (Vec<Profile>, Vec<Profile>) =
+        profiles.into_iter().partition(|p| p.server.is_stub());
+    if real.is_empty() && !stubs.is_empty() {
+        let names: Vec<&str> = stubs.iter().map(|p| p.name.as_str()).take(3).collect();
+        let mut msg = format!(
+            "Провайдер подписки не выдал серверы и ответил: «{}».",
+            names.join("», «")
+        );
+        if let Some(reason) = denial {
+            msg.push_str("\n\nПричина: ");
+            msg.push_str(reason);
+        }
+        return Err(msg);
+    }
+    Ok(real)
+}
+
 /// Адрес подписки содержит токен доступа — в сообщениях показываем только хост.
 fn host_of(url: &str) -> String {
     url::Url::parse(url)
@@ -754,8 +912,13 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let state_file = dir.join("state.json");
+            let mut store = Store::load(&state_file);
+            if store.device_id.is_empty() {
+                store.device_id = uuid::Uuid::new_v4().simple().to_string();
+                let _ = store.save(&state_file);
+            }
             app.manage(AppCtx {
-                store: Mutex::new(Store::load(&state_file)),
+                store: Mutex::new(store),
                 core: Core::default(),
                 state_file,
                 workdir: dir,
@@ -764,6 +927,8 @@ pub fn run() {
                 reconnect_attempts: AtomicU32::new(0),
                 start_lock: tokio::sync::Mutex::new(()),
                 startup_notice: Mutex::new(None),
+                blocked: AtomicBool::new(false),
+                no_ipv6: AtomicBool::new(false),
             });
             setup_tray(app)?;
             // При автозапуске с системой окно не показываем — живём в трее.
@@ -836,7 +1001,21 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_trace;
+    use super::{parse_trace, real_servers};
+    use crate::profile::parse_link;
+
+    #[test]
+    fn provider_stub_becomes_a_clear_error() {
+        let stub = parse_link("vless://id@0.0.0.0:1?type=tcp#%E2%9D%8C%20%D0%9D%D0%B5%D0%B8%D0%B7%D0%B2%D0%B5%D1%81%D1%82%D0%BD%D0%BE%D0%B5%20%D1%83%D1%81%D1%82%D1%80%D0%BE%D0%B9%D1%81%D1%82%D0%B2%D0%BE").unwrap();
+        let err = real_servers(vec![stub.clone()], Some("лимит устройств")).unwrap_err();
+        assert!(err.contains("Неизвестное устройство"), "{err}");
+        assert!(err.contains("Причина: лимит устройств"), "{err}");
+        // Настоящий сервер рядом с заглушкой — заглушка просто отбрасывается.
+        let real = parse_link("vless://id@de.example:443#DE").unwrap();
+        let kept = real_servers(vec![stub, real.clone()], None).unwrap();
+        assert_eq!(kept, vec![real]);
+        assert!(real_servers(vec![], None).unwrap().is_empty());
+    }
 
     #[test]
     fn cloudflare_trace() {

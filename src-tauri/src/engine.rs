@@ -53,9 +53,8 @@ impl Core {
         workdir: &Path,
         sink: EventSink,
     ) -> Result<(), String> {
-        self.stop().await;
-        self.logs.lock().unwrap().clear();
-
+        // Конфигурацию проверяем, пока прежнее ядро ещё работает: при ошибке
+        // оно остаётся нетронутым (работающий VPN или блокировка kill switch).
         let check = core_command(bin)
             .args(["check", "-c"])
             .arg(config)
@@ -69,6 +68,9 @@ impl Core {
                 String::from_utf8_lossy(&check.stderr).trim()
             ));
         }
+
+        self.stop().await;
+        self.logs.lock().unwrap().clear();
 
         let mut cmd = core_command(bin);
         cmd.args(["run", "-c"])

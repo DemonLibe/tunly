@@ -50,6 +50,19 @@ export function Settings({ state, run, notify, reconnectIfNeeded }: Props) {
         ))}
       </div>
 
+      <div className="section-title">Безопасность</div>
+      <Switch
+        checked={state.settings.killSwitch && !state.proxyOnly}
+        disabled={state.proxyOnly}
+        onChange={(v) => update({ killSwitch: v })}
+        title="Kill switch"
+        hint={
+          state.proxyOnly
+            ? "Недоступно в режиме системного прокси: блокировать нечем. Отключите этот режим ниже."
+            : "Если VPN неожиданно оборвётся, интернет блокируется, пока соединение не восстановится. Сайты и приложения, которые вы исключили из VPN, продолжают работать. Нажатие «Отключить» снимает блокировку."
+        }
+      />
+
       <div className="section-title">Режим работы</div>
       <Switch
         checked={state.proxyOnly}
@@ -82,10 +95,22 @@ export function Settings({ state, run, notify, reconnectIfNeeded }: Props) {
   );
 }
 
-function Switch(props: { checked: boolean; onChange: (v: boolean) => void; title: string; hint: string }) {
+function Switch(props: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  title: string;
+  hint: string;
+  disabled?: boolean;
+}) {
   return (
-    <label className="switch card">
-      <input type="checkbox" role="switch" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} />
+    <label className={`switch card ${props.disabled ? "disabled" : ""}`}>
+      <input
+        type="checkbox"
+        role="switch"
+        checked={props.checked}
+        disabled={props.disabled}
+        onChange={(e) => props.onChange(e.target.checked)}
+      />
       <span>
         {props.title}
         <span className="muted small hint">{props.hint}</span>

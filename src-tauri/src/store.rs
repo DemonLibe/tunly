@@ -60,6 +60,8 @@ pub struct AppSettings {
     /// Подключаться сразу после запуска приложения.
     pub autoconnect: bool,
     pub theme: Theme,
+    /// Блокировать интернет, если VPN неожиданно отключился (режим TUN).
+    pub kill_switch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -73,6 +75,9 @@ pub struct Store {
     /// (работает без прав администратора).
     pub proxy_only: bool,
     pub settings: AppSettings,
+    /// Случайный идентификатор этой установки. Передаётся серверам подписок
+    /// (`x-hwid`): провайдеры с лимитом устройств без него не выдают серверы.
+    pub device_id: String,
 }
 
 impl Store {
@@ -153,6 +158,7 @@ impl Store {
             settings: part("settings")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default(),
+            device_id: value["deviceId"].as_str().unwrap_or_default().to_string(),
         };
         store.fix_selection();
         (store, skipped)

@@ -26,6 +26,9 @@ pub struct BuildOptions {
     pub mixed_port: u16,
     /// Clash API для статистики: адрес и секрет (случайные на каждое подключение).
     pub controller: Option<(String, String)>,
+    /// IPv6 в TUN. В системах с отключённым IPv6 (в т. ч. Linux с
+    /// `ipv6.disable=1`) такой TUN не создаётся вовсе.
+    pub ipv6: bool,
 }
 
 impl Default for BuildOptions {
@@ -34,6 +37,7 @@ impl Default for BuildOptions {
             tun: true,
             mixed_port: 2080,
             controller: None,
+            ipv6: true,
         }
     }
 }
@@ -71,14 +75,20 @@ pub fn build_config(
     // (v2rayNG, Hiddify, Happ и др.): через него любое приложение узнаёт IP
     // сервера и сам факт VPN. В режиме TUN он не нужен, поэтому его нет.
     let inbounds = if opts.tun {
+        let address: &[&str] = if opts.ipv6 {
+            &["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+        } else {
+            &["172.19.0.1/30"]
+        };
         vec![json!({
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "tunly0",
-            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "address": address,
             "mtu": 9000,
             "auto_route": true,
-            "strict_route": true,
+            // strict_route добавляет правила IPv6 — без IPv6 в системе они не ставятся.
+            "strict_route": opts.ipv6,
             "stack": "mixed",
         })]
     } else {
@@ -118,6 +128,56 @@ pub fn build_config(
             json!({ "external_controller": addr, "secret": secret });
     }
     Ok(config)
+}
+
+/// Превращает рабочий конфиг в «аварийную блокировку» (kill switch): тот же
+/// TUN и те же правила, но всё, что шло через VPN, отклоняется, а не уходит
+/// напрямую. Трафик, который по правилам и так шёл мимо VPN (локальная сеть,
+/// «российские сайты напрямую», исключения), продолжает работать.
+pub fn to_killswitch(mut config: Value) -> Value {
+    config["outbounds"] = json!([{ "type": "direct", "tag": DIRECT }]);
+    if let Some(obj) = config.as_object_mut() {
+        obj.remove("endpoints");
+    }
+    config["http_clients"] = json!([{ "tag": DIRECT_HTTP }]);
+
+    let route = &mut config["route"];
+    route["default_http_client"] = json!(DIRECT_HTTP);
+    let blocks_by_default = route["final"] == PROXY;
+    route["final"] = json!(DIRECT);
+    if let Some(rules) = route["rules"].as_array_mut() {
+        for rule in rules.iter_mut() {
+            reject_if(rule, "outbound", PROXY);
+        }
+        if blocks_by_default {
+            rules.push(json!({ "action": "reject" }));
+        }
+    }
+
+    // DNS для заблокированного тоже не должен уходить провайдеру.
+    let dns = &mut config["dns"];
+    let blocks_by_default = dns["final"] == DNS_REMOTE;
+    dns["servers"] = json!([{ "type": "local", "tag": DNS_LOCAL }]);
+    dns["final"] = json!(DNS_LOCAL);
+    if let Some(rules) = dns["rules"].as_array_mut() {
+        for rule in rules.iter_mut() {
+            reject_if(rule, "server", DNS_REMOTE);
+        }
+        if blocks_by_default {
+            rules.push(json!({ "action": "reject" }));
+        }
+    }
+    config
+}
+
+/// Правило, ведущее в `target`, заменяется на отказ.
+fn reject_if(rule: &mut Value, key: &str, target: &str) {
+    if rule[key] == target {
+        if let Some(obj) = rule.as_object_mut() {
+            obj.remove(key);
+            obj.insert("action".into(), json!("reject"));
+        }
+    }
 }
 
 /// Адрес для замера задержки — тот же, что у `urltest` в режиме «Авто».
@@ -225,24 +285,12 @@ fn push_server(server: &Server, tag: &str, outbounds: &mut Vec<Value>, endpoints
             out
         }
     };
-    let (host, port) = server_address(server);
+    let (host, port) = server.address();
     let mut out = out;
     out["tag"] = json!(tag);
     out["server"] = json!(host);
     out["server_port"] = json!(port);
     outbounds.push(out);
-}
-
-fn server_address(server: &Server) -> (&str, u16) {
-    match server {
-        Server::Vless(v) => (&v.host, v.port),
-        Server::Wireguard(w) => (&w.host, w.port),
-        Server::Trojan(t) => (&t.host, t.port),
-        Server::Vmess(v) => (&v.host, v.port),
-        Server::Shadowsocks(s) => (&s.host, s.port),
-        Server::Hysteria2(h) => (&h.host, h.port),
-        Server::Tuic(t) => (&t.host, t.port),
-    }
 }
 
 /// TLS для QUIC-протоколов (Hysteria2, TUIC): включён всегда, ALPN по умолчанию h3.
@@ -712,6 +760,9 @@ tuic://3f6c1a4e-6f1e-4b35-9a9e-1c2d3e4f5a6b:pw@u.example:443?congestion_control=
             })
             .collect();
         configs.push(build_probe_config(&refs, "127.0.0.1:9090", "secret"));
+        // Kill switch для всех вариантов маршрутизации.
+        let blocked: Vec<Value> = configs[..4].iter().cloned().map(to_killswitch).collect();
+        configs.extend(blocked);
         configs.push(
             build_config(
                 &every,
@@ -768,6 +819,62 @@ tuic://3f6c1a4e-6f1e-4b35-9a9e-1c2d3e4f5a6b:pw@u.example:443?congestion_control=
         );
         assert_eq!(sets[1]["format"], "binary");
         assert_eq!(cfg["dns"]["rules"][0]["server"], DNS_REMOTE);
+    }
+
+    #[test]
+    fn tun_without_ipv6_has_no_v6_pieces() {
+        let all = profiles();
+        let opts = BuildOptions {
+            ipv6: false,
+            ..Default::default()
+        };
+        let cfg = build_config(&[&all[0]], &RoutingSettings::default(), &opts).unwrap();
+        let tun = &cfg["inbounds"][0];
+        assert_eq!(tun["address"], json!(["172.19.0.1/30"]));
+        assert_eq!(tun["strict_route"], false);
+    }
+
+    #[test]
+    fn killswitch_rejects_what_went_through_vpn() {
+        let all = profiles();
+        let routing = RoutingSettings {
+            direct_ru: true,
+            domains: vec!["bank.example".into()],
+            iplist_groups: vec!["youtube".into()],
+            ..Default::default()
+        };
+        let cfg =
+            to_killswitch(build_config(&[&all[0]], &routing, &BuildOptions::default()).unwrap());
+        // Ни одного пути через VPN-сервер не осталось.
+        assert_eq!(
+            cfg["outbounds"],
+            json!([{ "type": "direct", "tag": DIRECT }])
+        );
+        assert!(!cfg.to_string().contains(PROXY));
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        // Исключения пользователя по-прежнему идут напрямую…
+        assert!(rules.contains(&json!({ "domain_suffix": ["bank.example"], "outbound": DIRECT })));
+        // …а списки заблокированных и всё остальное — отклоняются.
+        assert!(rules
+            .iter()
+            .any(|r| r["rule_set"][0] == "iplist-domains-youtube" && r["action"] == "reject"));
+        assert_eq!(rules.last().unwrap(), &json!({ "action": "reject" }));
+        assert_eq!(
+            cfg["dns"]["rules"].as_array().unwrap().last().unwrap(),
+            &json!({ "action": "reject" })
+        );
+
+        // «Только выбранное»: остальное и так шло напрямую, блокируется только список.
+        let only = RoutingSettings {
+            mode: SplitMode::Only,
+            domains: vec!["youtube.com".into()],
+            ..Default::default()
+        };
+        let cfg = to_killswitch(build_config(&[&all[0]], &only, &BuildOptions::default()).unwrap());
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.contains(&json!({ "domain_suffix": ["youtube.com"], "action": "reject" })));
+        assert_ne!(rules.last().unwrap(), &json!({ "action": "reject" }));
+        assert_eq!(cfg["route"]["final"], DIRECT);
     }
 
     #[test]

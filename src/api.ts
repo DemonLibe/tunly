@@ -43,6 +43,8 @@ export type Theme = "system" | "light" | "dark";
 export interface AppSettings {
   autoconnect: boolean;
   theme: Theme;
+  /** Блокировать интернет, если VPN неожиданно отключился (режим TUN). */
+  killSwitch: boolean;
 }
 
 export interface IpInfo {
@@ -84,6 +86,8 @@ export interface AppState {
   settings: AppSettings;
   /** Запускается ли Tunly при входе в систему. */
   autostart: boolean;
+  /** Kill switch сработал: VPN отключился, интернет заблокирован. */
+  blocked: boolean;
 }
 
 export interface ImportReport {

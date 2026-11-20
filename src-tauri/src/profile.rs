@@ -62,6 +62,28 @@ pub struct Vless {
     pub transport: Transport,
 }
 
+impl Server {
+    pub fn address(&self) -> (&str, u16) {
+        match self {
+            Server::Vless(v) => (&v.host, v.port),
+            Server::Wireguard(w) => (&w.host, w.port),
+            Server::Trojan(t) => (&t.host, t.port),
+            Server::Vmess(v) => (&v.host, v.port),
+            Server::Shadowsocks(s) => (&s.host, s.port),
+            Server::Hysteria2(h) => (&h.host, h.port),
+            Server::Tuic(t) => (&t.host, t.port),
+        }
+    }
+
+    /// Сервер-заглушка: панели подписок передают так сообщения пользователю
+    /// («Неизвестное устройство», «Подписка истекла») — запись с несуществующим
+    /// адресом вроде `0.0.0.0:1`, у которой смысл несёт только название.
+    pub fn is_stub(&self) -> bool {
+        let (host, port) = self.address();
+        port == 0 || matches!(host, "0.0.0.0" | "::" | "127.0.0.1" | "::1" | "localhost")
+    }
+}
+
 impl Vless {
     /// Поля TLS у VLESS хранятся плоско (так сохранены профили с первых версий).
     pub fn tls(&self) -> Tls {
@@ -1119,6 +1141,15 @@ PersistentKeepalive = 25
         assert_eq!(t.password, "pw");
         assert_eq!(t.congestion_control.as_deref(), Some("bbr"));
         assert!(t.insecure);
+    }
+
+    #[test]
+    fn provider_stub_is_recognized() {
+        // Так StealthSurf отвечает незнакомому приложению.
+        let p = parse_link("vless://id@0.0.0.0:1?security=&type=tcp&headerType=&path=&host=#%E2%9D%8C%20%D0%9D%D0%B5%D0%B8%D0%B7%D0%B2%D0%B5%D1%81%D1%82%D0%BD%D0%BE%D0%B5%20%D1%83%D1%81%D1%82%D1%80%D0%BE%D0%B9%D1%81%D1%82%D0%B2%D0%BE").unwrap();
+        assert!(p.server.is_stub());
+        assert_eq!(p.name, "❌ Неизвестное устройство");
+        assert!(!parse_link(REALITY).unwrap().server.is_stub());
     }
 
     #[test]
