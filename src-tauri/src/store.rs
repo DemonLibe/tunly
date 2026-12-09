@@ -74,6 +74,7 @@ pub struct Store {
     /// Не создавать TUN, а только поднять локальный прокси 127.0.0.1:2080
     /// (работает без прав администратора).
     pub proxy_only: bool,
+    pub hide_tray_servers: bool,
     pub settings: AppSettings,
     /// Случайный идентификатор этой установки. Передаётся серверам подписок
     /// (`x-hwid`): провайдеры с лимитом устройств без него не выдают серверы.
@@ -155,6 +156,7 @@ impl Store {
             routing,
             selected,
             proxy_only: value["proxyOnly"].as_bool().unwrap_or(false),
+            hide_tray_servers: value["hideTrayServers"].as_bool().unwrap_or(false),
             settings: part("settings")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default(),
@@ -376,6 +378,7 @@ mod tests {
         assert_eq!(s.routing.mode, crate::routing::SplitMode::Only);
         assert_eq!(s.routing.iplist_groups, vec!["youtube"]);
         assert!(s.proxy_only);
+        assert!(!s.hide_tray_servers);
         // Выбранный профиль пропал — выбор сбрасывается на «Авто».
         assert_eq!(s.selected, Selection::Auto);
     }
@@ -390,12 +393,14 @@ mod tests {
         s.routing.iplist_groups = vec!["discord".into()];
         s.routing.direct_ru = true;
         s.proxy_only = true;
+        s.hide_tray_servers = true;
         s.save(&path).unwrap();
         s.save(&path).unwrap(); // повторная запись поверх существующего файла
         let loaded = Store::load(&path);
         assert_eq!(loaded.profiles, s.profiles);
         assert_eq!(loaded.routing, s.routing);
         assert!(loaded.proxy_only);
+        assert!(loaded.hide_tray_servers);
         assert!(!path.with_extension("json.bak").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

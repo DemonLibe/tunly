@@ -8,7 +8,7 @@ mod singbox;
 mod store;
 mod sysproxy;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use serde::Serialize;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
@@ -39,6 +39,8 @@ struct AppCtx {
     /// Запуск и остановка ядра по одному: автопереподключение, кнопка и трей
     /// иначе могут запускать sing-box одновременно.
     start_lock: tokio::sync::Mutex<()>,
+    probe_lock: tokio::sync::Mutex<()>,
+    unavailable_servers: Mutex<HashSet<String>>,
     /// Ошибка автоподключения при запуске: интерфейс забирает её, когда загрузится.
     startup_notice: Mutex<Option<String>>,
     /// Работает kill switch: VPN оборвался, и трафик заблокирован.
@@ -146,8 +148,11 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn rename_profile(ctx: State<'_, AppCtx>, id: String, name: String) -> Result<(), String> {
-    ctx.update(|s| s.rename_profile(&id, &name))?
+fn rename_profile(app: AppHandle, id: String, name: String) -> Result<(), String> {
+    app.state::<AppCtx>()
+        .update(|s| s.rename_profile(&id, &name))??;
+    refresh_tray_servers(&app);
+    Ok(())
 }
 
 /// Буфер обмена читается на стороне Rust: во встроенном WebView
@@ -233,10 +238,11 @@ fn parse_trace(text: &str) -> Option<IpInfo> {
 /// одну или несколько ссылок `vless://` / `wireguard://`, base64 или конфиг WireGuard.
 #[tauri::command]
 async fn import_text(
-    ctx: State<'_, AppCtx>,
+    app: AppHandle,
     text: String,
     insecure: Option<bool>,
 ) -> Result<ImportReport, String> {
+    let ctx = app.state::<AppCtx>();
     let text = text.trim();
     let is_subscription_url = (text.starts_with("https://") || text.starts_with("http://"))
         && !text.contains(char::is_whitespace);
@@ -256,6 +262,7 @@ async fn import_text(
             s.set_subscription_usage(text, usage);
             added
         })?;
+        refresh_tray_servers(&app);
         return Ok(ImportReport { added, errors });
     }
 
@@ -264,6 +271,7 @@ async fn import_text(
         return Err(no_servers_error(&errors));
     }
     let added = ctx.update(|s| s.add_profiles(profiles))?;
+    refresh_tray_servers(&app);
     Ok(ImportReport { added, errors })
 }
 
@@ -323,6 +331,7 @@ async fn refresh_subs(
             }
         }
     })?;
+    refresh_tray_servers(app);
     let _ = app.emit("state-changed", ());
     Ok(errors)
 }
@@ -339,18 +348,37 @@ async fn auto_refresh_subscriptions(app: AppHandle) {
 }
 
 #[tauri::command]
-fn delete_profile(ctx: State<'_, AppCtx>, id: String) -> Result<(), String> {
-    ctx.update(|s| s.remove_profile(&id))
+fn delete_profile(app: AppHandle, id: String) -> Result<(), String> {
+    app.state::<AppCtx>().update(|s| s.remove_profile(&id))?;
+    refresh_tray_servers(&app);
+    Ok(())
 }
 
 #[tauri::command]
-fn delete_subscription(ctx: State<'_, AppCtx>, id: String) -> Result<(), String> {
-    ctx.update(|s| s.remove_subscription(&id))
+fn delete_subscription(app: AppHandle, id: String) -> Result<(), String> {
+    app.state::<AppCtx>()
+        .update(|s| s.remove_subscription(&id))?;
+    refresh_tray_servers(&app);
+    Ok(())
 }
 
 #[tauri::command]
-fn select(ctx: State<'_, AppCtx>, selection: Selection) -> Result<(), String> {
-    ctx.update(|s| s.selected = selection)
+fn select(app: AppHandle, selection: Selection) -> Result<(), String> {
+    set_selection(&app, selection)
+}
+
+fn set_selection(app: &AppHandle, selection: Selection) -> Result<(), String> {
+    app.state::<AppCtx>().update(|store| {
+        if let Selection::Profile(id) = &selection {
+            if !store.profiles.iter().any(|profile| &profile.id == id) {
+                return Err("Выбранный сервер больше не существует".to_string());
+            }
+        }
+        store.selected = selection;
+        Ok(())
+    })??;
+    refresh_tray_servers(app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -373,7 +401,16 @@ fn set_proxy_only(ctx: State<'_, AppCtx>, value: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn ping_all(ctx: State<'_, AppCtx>) -> Result<HashMap<String, Option<u32>>, String> {
+async fn ping_all(app: AppHandle) -> Result<HashMap<String, Option<u32>>, String> {
+    let ctx = app.state::<AppCtx>();
+    let _probe = ctx.probe_lock.lock().await;
+    measure_servers(&app, &ctx).await
+}
+
+async fn measure_servers(
+    app: &AppHandle,
+    ctx: &AppCtx,
+) -> Result<HashMap<String, Option<u32>>, String> {
     let profiles: Vec<Profile> = ctx.store.lock().unwrap().profiles.clone();
     if profiles.is_empty() {
         return Ok(HashMap::new());
@@ -391,7 +428,14 @@ async fn ping_all(ctx: State<'_, AppCtx>) -> Result<HashMap<String, Option<u32>>
             singbox::PROBE_URL,
         )
         .await?;
-    Ok(profiles.into_iter().map(|p| p.id).zip(delays).collect())
+    let results: HashMap<_, _> = profiles.into_iter().map(|p| p.id).zip(delays).collect();
+    *ctx.unavailable_servers.lock().unwrap() = results
+        .iter()
+        .filter(|(_, delay)| delay.is_none())
+        .map(|(id, _)| id.clone())
+        .collect();
+    refresh_tray_servers(app);
+    Ok(results)
 }
 
 #[tauri::command]
@@ -540,6 +584,8 @@ fn set_connected(app: &AppHandle, connected: bool) {
 struct TrayItems {
     toggle: MenuItem<tauri::Wry>,
     unblock: MenuItem<tauri::Wry>,
+    servers: Submenu<tauri::Wry>,
+    show_servers: CheckMenuItem<tauri::Wry>,
     action: tokio::sync::Mutex<()>,
 }
 
@@ -553,6 +599,159 @@ fn show_window(app: &AppHandle) {
     }
 }
 
+const TRAY_AUTO: &str = "tray-server-auto";
+const TRAY_PROFILE_PREFIX: &str = "tray-profile:";
+
+struct TrayServerGroup<'a> {
+    name: &'a str,
+    servers: Vec<&'a Profile>,
+    unavailable: Vec<&'a Profile>,
+}
+
+fn tray_server_groups<'a>(
+    store: &'a Store,
+    unavailable: &HashSet<String>,
+) -> Vec<TrayServerGroup<'a>> {
+    let group = |name| TrayServerGroup {
+        name,
+        servers: Vec::new(),
+        unavailable: Vec::new(),
+    };
+    let mut groups = vec![group("Добавленные вручную")];
+    let mut indexes = HashMap::new();
+    for subscription in &store.subscriptions {
+        indexes.insert(subscription.id.as_str(), groups.len());
+        groups.push(group(subscription.name.as_str()));
+    }
+    for profile in &store.profiles {
+        let index = profile
+            .subscription_id
+            .as_deref()
+            .and_then(|id| indexes.get(id).copied())
+            .unwrap_or_default();
+        let group = &mut groups[index];
+        if unavailable.contains(&profile.id) {
+            group.unavailable.push(profile);
+        } else {
+            group.servers.push(profile);
+        }
+    }
+    groups.retain(|group| !group.servers.is_empty() || !group.unavailable.is_empty());
+    groups
+}
+
+fn append_tray_profiles(
+    app: &AppHandle,
+    menu: &Submenu<tauri::Wry>,
+    profiles: Vec<&Profile>,
+    selected: &Selection,
+) -> tauri::Result<()> {
+    for profile in profiles {
+        menu.append(&CheckMenuItem::with_id(
+            app,
+            format!("{TRAY_PROFILE_PREFIX}{}", profile.id),
+            &profile.name,
+            true,
+            matches!(selected, Selection::Profile(id) if id == &profile.id),
+            None::<&str>,
+        )?)?;
+    }
+    Ok(())
+}
+
+fn populate_tray_servers(
+    app: &AppHandle,
+    menu: &Submenu<tauri::Wry>,
+    store: &Store,
+    unavailable: &HashSet<String>,
+) -> tauri::Result<()> {
+    for index in (0..menu.items()?.len()).rev() {
+        menu.remove_at(index)?;
+    }
+    menu.set_enabled(!store.profiles.is_empty())?;
+    menu.append(&CheckMenuItem::with_id(
+        app,
+        TRAY_AUTO,
+        "Авто — самый быстрый",
+        true,
+        store.selected == Selection::Auto,
+        None::<&str>,
+    )?)?;
+    if !store.hide_tray_servers {
+        menu.append(&MenuItem::with_id(
+            app,
+            "tray-check-servers",
+            "Проверить доступность",
+            true,
+            None::<&str>,
+        )?)?;
+        for entry in tray_server_groups(store, unavailable) {
+            let group = Submenu::new(app, entry.name, true)?;
+            append_tray_profiles(app, &group, entry.servers, &store.selected)?;
+            if !entry.unavailable.is_empty() {
+                let submenu = Submenu::new(app, "Недоступно", true)?;
+                append_tray_profiles(app, &submenu, entry.unavailable, &store.selected)?;
+                group.append(&submenu)?;
+            }
+            menu.append(&group)?;
+        }
+    }
+    Ok(())
+}
+
+fn refresh_tray_servers(app: &AppHandle) {
+    if app.try_state::<TrayItems>().is_none() {
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let tray = handle.state::<TrayItems>();
+        let ctx = handle.state::<AppCtx>();
+        let store = ctx.store.lock().unwrap().clone();
+        let unavailable = ctx.unavailable_servers.lock().unwrap().clone();
+        if let Err(error) = tray
+            .show_servers
+            .set_checked(!store.hide_tray_servers)
+            .and_then(|_| populate_tray_servers(&handle, &tray.servers, &store, &unavailable))
+        {
+            eprintln!("Не удалось обновить серверы в трее: {error}");
+        }
+    });
+}
+
+fn show_tray_error(app: &AppHandle, error: String) {
+    *app.state::<AppCtx>().startup_notice.lock().unwrap() = Some(error);
+    show_window(app);
+    let _ = app.emit("notice-pending", ());
+}
+
+fn select_tray_server(app: &AppHandle, selection: Selection) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let tray = app.state::<TrayItems>();
+        let Ok(_action) = tray.action.try_lock() else {
+            refresh_tray_servers(&app);
+            return;
+        };
+        let ctx = app.state::<AppCtx>();
+        if ctx.store.lock().unwrap().selected == selection {
+            refresh_tray_servers(&app);
+            return;
+        }
+        if let Err(error) = set_selection(&app, selection) {
+            refresh_tray_servers(&app);
+            show_tray_error(&app, error);
+            return;
+        }
+        let _ = app.emit("state-changed", ());
+        if !ctx.blocked.load(Ordering::SeqCst) && ctx.core.is_running().await {
+            if let Err(error) = vpn_on(&app).await {
+                show_tray_error(&app, error);
+            }
+        }
+    });
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "tray-show", "Открыть Tunly", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "tray-toggle", "Подключить VPN", true, None::<&str>)?;
@@ -564,6 +763,18 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let quit = MenuItem::with_id(app, "tray-quit", "Выход из Tunly", true, None::<&str>)?;
+    let ctx = app.state::<AppCtx>();
+    let store = ctx.store.lock().unwrap().clone();
+    let servers = Submenu::new(app, "Серверы", true)?;
+    populate_tray_servers(app.handle(), &servers, &store, &HashSet::new())?;
+    let show_servers = CheckMenuItem::with_id(
+        app,
+        "tray-show-servers",
+        "Показывать списки серверов",
+        true,
+        !store.hide_tray_servers,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(
         app,
         &[
@@ -571,6 +782,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             &PredefinedMenuItem::separator(app)?,
             &toggle,
             &unblock,
+            &servers,
+            &show_servers,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
@@ -584,6 +797,32 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray-show" => show_window(app),
+            TRAY_AUTO => select_tray_server(app, Selection::Auto),
+            "tray-check-servers" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let ctx = app.state::<AppCtx>();
+                    let Ok(_probe) = ctx.probe_lock.try_lock() else {
+                        return;
+                    };
+                    if let Err(error) = measure_servers(&app, &ctx).await {
+                        show_tray_error(&app, error);
+                    }
+                });
+            }
+            "tray-show-servers" => {
+                let ctx = app.state::<AppCtx>();
+                if let Err(error) =
+                    ctx.update(|store| store.hide_tray_servers = !store.hide_tray_servers)
+                {
+                    show_tray_error(app, error);
+                }
+                refresh_tray_servers(app);
+            }
+            id if id.starts_with(TRAY_PROFILE_PREFIX) => {
+                let id = id.trim_start_matches(TRAY_PROFILE_PREFIX);
+                select_tray_server(app, Selection::Profile(id.to_owned()));
+            }
             "tray-toggle" | "tray-unblock" => {
                 let unblock = event.id.as_ref() == "tray-unblock";
                 let app = app.clone();
@@ -601,10 +840,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     } else if ctx.core.is_running().await && !blocked {
                         vpn_off(&app).await;
                     } else if let Err(error) = vpn_on(&app).await {
-                        // Сохраняем ошибку на случай, если WebView ещё загружается.
-                        *ctx.startup_notice.lock().unwrap() = Some(error);
-                        show_window(&app);
-                        let _ = app.emit("notice-pending", ());
+                        show_tray_error(&app, error);
                     }
                 });
             }
@@ -637,6 +873,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     app.manage(TrayItems {
         toggle,
         unblock,
+        servers,
+        show_servers,
         action: tokio::sync::Mutex::new(()),
     });
     Ok(())
@@ -984,6 +1222,8 @@ pub fn run() {
                 wanted: AtomicBool::new(false),
                 reconnect_attempts: AtomicU32::new(0),
                 start_lock: tokio::sync::Mutex::new(()),
+                probe_lock: tokio::sync::Mutex::new(()),
+                unavailable_servers: Mutex::new(HashSet::new()),
                 startup_notice: Mutex::new(None),
                 blocked: AtomicBool::new(false),
                 no_ipv6: AtomicBool::new(false),
@@ -1083,6 +1323,50 @@ mod tests {
         let kept = real_servers(vec![stub, real.clone()], None).unwrap();
         assert_eq!(kept, vec![real]);
         assert!(real_servers(vec![], None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tray_groups_preserve_subscription_order_and_keep_manual_servers() {
+        let mut store = super::Store::default();
+        let server = |name| parse_link(&format!("vless://id@{name}.example:443#{name}")).unwrap();
+        store.add_profiles(vec![server("manual")]);
+        let mut orphan = server("orphan");
+        orphan.subscription_id = Some("missing".into());
+        store.profiles.push(orphan);
+        store.upsert_subscription(
+            "https://example.test/first",
+            Some("Первая".into()),
+            false,
+            vec![server("one"), server("two")],
+        );
+        store.upsert_subscription(
+            "https://example.test/second",
+            Some("Вторая".into()),
+            false,
+            vec![server("three")],
+        );
+        let unavailable = store
+            .profiles
+            .iter()
+            .filter(|p| p.name == "two" || p.name == "three")
+            .map(|p| p.id.clone())
+            .collect();
+        let groups = super::tray_server_groups(&store, &unavailable);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].name, "Добавленные вручную");
+        assert_eq!(groups[0].servers[0].name, "manual");
+        assert_eq!(groups[0].servers[1].name, "orphan");
+        assert!(groups[0].unavailable.is_empty());
+        assert_eq!(groups[1].name, "Первая");
+        assert_eq!(groups[1].servers[0].name, "one");
+        assert_eq!(groups[1].unavailable[0].name, "two");
+        assert_eq!(groups[2].name, "Вторая");
+        assert!(groups[2].servers.is_empty());
+        assert_eq!(groups[2].unavailable[0].name, "three");
+
+        let rechecked = super::tray_server_groups(&store, &Default::default());
+        assert!(rechecked[1].unavailable.is_empty());
+        assert_eq!(rechecked[1].servers[1].name, "two");
     }
 
     #[test]

@@ -1026,11 +1026,11 @@ PersistentKeepalive = 25
 
     #[test]
     fn base64_subscription_with_errors() {
-        let plain = format!("{REALITY}\nsocks://abc\n\nvless://id@h.example:443#Second\n");
+        let plain = format!("{REALITY}\nsocks://abc\n\nvless://id@h.example:443#%F0%9F%87%B2%F0%9F%87%BD%20Second\n");
         let encoded = base64::engine::general_purpose::STANDARD.encode(plain);
         let (profiles, errors) = parse_import(&encoded);
         assert_eq!(profiles.len(), 2);
-        assert_eq!(profiles[1].name, "Second");
+        assert_eq!(profiles[1].name, "🇲🇽 Second");
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("socks"), "{errors:?}");
     }

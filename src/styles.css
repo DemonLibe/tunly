@@ -16,7 +16,7 @@
   --radius: 16px;
   --header-height: 64px;
   --sidebar-width: 174px;
-  font-family: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: "Manrope Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 15px;
   line-height: 1.45;
   color: var(--text);
@@ -212,6 +212,12 @@ button.link.danger:hover { color: var(--danger); }
 }
 :root[data-theme="dark"] .badge { color: hsl(var(--hue) 85% 72%); }
 .badge.auto { color: var(--accent); background: var(--accent-soft); }
+
+.badge.badge-flag { background: var(--surface-2); }
+.country-flag[class] { --CountryFlagIcon-height: 16px; border-radius: 3px; flex: none; box-shadow: 0 0 0 1px #151a3422; }
+.group-name { display: flex; align-items: center; gap: 8px; }
+.group-name .country-flag[class] { --CountryFlagIcon-height: 12px; }
+.group-name > span { min-width: 0; overflow-wrap: anywhere; }
 
 .group-title {
   display: flex; justify-content: space-between; align-items: center;

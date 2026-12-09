@@ -1,5 +1,6 @@
 import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
+import { hasFlag } from "country-flag-icons";
 import {
   api,
   AppState,
@@ -14,7 +15,7 @@ import {
   timeAgo,
 } from "../api";
 import type { Run } from "../App";
-import { badgeHue, countryOf } from "../country";
+import { badgeHue, countryName, countryOf, explicitFlag } from "../country";
 import {
   BoltIcon,
   ClipboardIcon,
@@ -296,7 +297,7 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
         {groups.map((g) => (
           <section key={g.sub?.id ?? "manual"}>
             <div className="group-title">
-              <span className="grow">{g.title}</span>
+              <SubscriptionTitle title={g.title} />
               {g.sub && (
                 <>
                   <button
@@ -522,8 +523,28 @@ function QrModal({ profile, onCopy, onClose }: { profile: Profile; onCopy: () =>
   );
 }
 
+function CountryFlag({ code }: { code: string }) {
+  return <span className={`country-flag flag:${code}`} role="img" aria-label={countryName(code)} />;
+}
+
+function SubscriptionTitle({ title }: { title: string }) {
+  const country = explicitFlag(title);
+  if (!country || !hasFlag(country.code)) {
+    return <span className="group-name grow"><span>{title}</span></span>;
+  }
+  return (
+    <span className="group-name grow">
+      <CountryFlag code={country.code} />
+      <span>{country.label}</span>
+    </span>
+  );
+}
+
 function Badge({ name }: { name: string }) {
   const { code } = countryOf(name);
+  if (code && hasFlag(code)) {
+    return <span className="badge badge-flag"><CountryFlag code={code} /></span>;
+  }
   if (!code) {
     return (
       <span className="badge">
