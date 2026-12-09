@@ -415,6 +415,30 @@ button.link.armed { color: var(--danger); font-weight: 700; }
 .sub-info.ok .meter i { background: var(--warn); }
 .sub-info.bad .meter i { background: var(--danger); }
 
+.subscription-card { padding: 10px 12px; }
+.subscription-card .group-title { gap: 8px; margin-bottom: 6px; }
+.subscription-toggle {
+  flex: 1; min-width: 0; justify-content: flex-start; gap: 8px;
+  padding: 5px 2px; border: 0; background: transparent; text-align: left;
+}
+.subscription-toggle:disabled { opacity: 1; }
+.subscription-toggle .group-name { font-weight: 720; }
+.subscription-chevron {
+  flex: none; width: 7px; height: 7px; border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg);
+}
+.subscription-toggle[aria-expanded="true"] .subscription-chevron { transform: rotate(45deg); }
+.subscription-count {
+  flex: none; padding: 1px 5px; border-radius: 6px;
+  background: var(--surface-2); color: var(--muted); font-size: 11px;
+}
+.subscription-card .sub-info { margin: 0 2px; }
+.subscription-card .servers { border-top: 1px solid var(--border); padding-top: 6px; gap: 3px; }
+.server-library > .subscription-card .servers { margin-top: 8px; }
+.subscription-card .servers li { border-radius: 9px; }
+.subscription-card .servers li:not(.selected):not(.open) { border-color: transparent; background: transparent; }
+.subscription-card .servers li:not(.selected):not(.open):hover { background: var(--surface-2); }
+
 /* ---------- окно с QR-кодом ---------- */
 
 .modal-backdrop {

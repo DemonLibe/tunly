@@ -52,6 +52,7 @@ let pingCache: { key: string; pings: Record<string, number | null> } = { key: ""
 /** С какого числа серверов показывать поиск и сортировку. */
 const TOOLS_FROM = 6;
 const SORT_KEY = "tunly-sort-by-ping";
+const COLLAPSED_KEY = "tunly-collapsed-subscriptions";
 
 export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeeded, goImport, onPaste }: Props) {
   const profilesKey = state.profiles.map((p) => p.id).join(",");
@@ -60,6 +61,33 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
   const [pingError, setPingError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [sortByPing, setSortByPing] = useState(() => localStorage.getItem(SORT_KEY) === "1");
+  const [collapsedSubscriptions, setCollapsedSubscriptions] = useState<Set<string>>(() => {
+    try {
+      const ids: unknown = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
+      if (Array.isArray(ids)) return new Set(ids.filter((id): id is string => typeof id === "string"));
+    } catch {
+      // Настройки оформления могут быть недоступны.
+    }
+    return new Set();
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsedSubscriptions]));
+    } catch {
+      // Сворачивание по-прежнему работает на открытой вкладке.
+    }
+  }, [collapsedSubscriptions]);
+
+  function toggleSubscription(id: string) {
+    setCollapsedSubscriptions((previous) => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
   /** Сервер, у которого раскрыты действия. */
   const [openId, setOpenId] = useState<string | null>(null);
   const [qrFor, setQrFor] = useState<Profile | null>(null);
@@ -294,56 +322,75 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
 
         {nothingFound && <p className="muted not-found">По запросу «{query.trim()}» ничего не найдено.</p>}
 
-        {groups.map((g) => (
-          <section key={g.sub?.id ?? "manual"}>
-            <div className="group-title">
-              <SubscriptionTitle title={g.title} />
-              {g.sub && (
-                <>
+        {groups.map((g) => {
+          const subscription = g.sub;
+          const listId = subscription ? `subscription-servers-${subscription.id}` : undefined;
+          const expanded = !subscription || Boolean(needle) || !collapsedSubscriptions.has(subscription.id);
+          return (
+            <section key={subscription?.id ?? "manual"} className={subscription ? "subscription-card card" : undefined}>
+              <div className="group-title">
+                {subscription ? (
                   <button
-                    className="link"
-                    disabled={busy}
-                    title="Обновить подписки"
-                    onClick={() =>
-                      run(async () => {
-                        const errors = await api.refreshSubscriptions();
-                        if (errors.length) throw errors.join("\n");
-                      }, "Подписки обновлены")
-                    }
+                    className="subscription-toggle"
+                    aria-expanded={expanded}
+                    aria-controls={listId}
+                    disabled={Boolean(needle)}
+                    onClick={() => toggleSubscription(subscription.id)}
                   >
-                    <RefreshIcon size={14} />
-                    Обновить
+                    <span className="subscription-chevron" aria-hidden="true" />
+                    <SubscriptionTitle title={g.title} />
+                    <span className="subscription-count" aria-label={`Серверов: ${g.items.length}`}>{g.items.length}</span>
                   </button>
-                  <ConfirmButton
-                    className="link danger"
-                    confirmLabel="Точно удалить?"
-                    onConfirm={() => run(() => api.deleteSubscription(g.sub!.id))}
-                  >
-                    Удалить
-                  </ConfirmButton>
-                </>
-              )}
-            </div>
-            {g.sub && <SubscriptionInfo sub={g.sub} />}
-            <ul className="servers">
-              {g.items.map((p) => (
-                <ServerRow
-                  key={p.id}
-                  profile={p}
-                  selected={isSelected({ kind: "profile", id: p.id })}
-                  open={openId === p.id}
-                  ping={<Ping value={pings[p.id]} pending={pinging && !(p.id in pings)} />}
-                  onSelect={() => !busy && choose({ kind: "profile", id: p.id })}
-                  onToggle={() => setOpenId(openId === p.id ? null : p.id)}
-                  onRename={(name) => run(() => api.renameProfile(p.id, name))}
-                  onCopy={() => copyLink(p)}
-                  onQr={() => setQrFor(p)}
-                  onDelete={() => run(() => api.deleteProfile(p.id))}
-                />
-              ))}
-            </ul>
-          </section>
-        ))}
+                ) : <SubscriptionTitle title={g.title} />}
+                {subscription && (
+                  <>
+                    <button
+                      className="link"
+                      disabled={busy}
+                      title="Обновить подписки"
+                      onClick={() =>
+                        run(async () => {
+                          const errors = await api.refreshSubscriptions();
+                          if (errors.length) throw errors.join("\n");
+                        }, "Подписки обновлены")
+                      }
+                    >
+                      <RefreshIcon size={14} />
+                      Обновить
+                    </button>
+                    <ConfirmButton
+                      className="link danger"
+                      confirmLabel="Точно удалить?"
+                      onConfirm={() => run(() => api.deleteSubscription(subscription.id))}
+                    >
+                      Удалить
+                    </ConfirmButton>
+                  </>
+                )}
+              </div>
+              {subscription && <SubscriptionInfo sub={subscription} />}
+              <div id={listId} hidden={!expanded}>
+                <ul className="servers">
+                  {g.items.map((p) => (
+                    <ServerRow
+                      key={p.id}
+                      profile={p}
+                      selected={isSelected({ kind: "profile", id: p.id })}
+                      open={openId === p.id}
+                      ping={<Ping value={pings[p.id]} pending={pinging && !(p.id in pings)} />}
+                      onSelect={() => !busy && choose({ kind: "profile", id: p.id })}
+                      onToggle={() => setOpenId(openId === p.id ? null : p.id)}
+                      onRename={(name) => run(() => api.renameProfile(p.id, name))}
+                      onCopy={() => copyLink(p)}
+                      onQr={() => setQrFor(p)}
+                      onDelete={() => run(() => api.deleteProfile(p.id))}
+                    />
+                  ))}
+                </ul>
+              </div>
+            </section>
+          );
+        })}
 
       </section>
 
