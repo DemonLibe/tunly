@@ -473,33 +473,66 @@ async fn engage_killswitch(app: &AppHandle) -> bool {
     engaged
 }
 
-/// Сообщает интерфейсу и трею, подключён ли VPN.
+const TRAY_ID: &str = "tunly-tray";
+
+#[derive(Clone, Copy)]
+enum TrayStatus {
+    Offline,
+    Connected,
+    Blocked,
+}
+
+impl TrayStatus {
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Offline => "Tunly — отключено",
+            Self::Connected => "Tunly — защищено",
+            Self::Blocked => "Tunly — интернет заблокирован (kill switch)",
+        }
+    }
+
+    fn image(self) -> tauri::Result<tauri::image::Image<'static>> {
+        #[cfg(target_os = "macos")]
+        let png: &[u8] = match self {
+            Self::Offline => include_bytes!("../icons/tray-mac-off.png"),
+            Self::Connected => include_bytes!("../icons/tray-mac-on.png"),
+            Self::Blocked => include_bytes!("../icons/tray-mac-blocked.png"),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let png: &[u8] = match self {
+            Self::Offline => include_bytes!("../icons/tray-off.png"),
+            Self::Connected => include_bytes!("../icons/tray-on.png"),
+            Self::Blocked => include_bytes!("../icons/tray-blocked.png"),
+        };
+        tauri::image::Image::from_bytes(png)
+    }
+}
+
+/// Сообщает интерфейсу и трею состояние VPN.
 fn set_connected(app: &AppHandle, connected: bool) {
     let blocked = app.state::<AppCtx>().blocked.load(Ordering::SeqCst);
+    let status = if connected {
+        TrayStatus::Connected
+    } else if blocked {
+        TrayStatus::Blocked
+    } else {
+        TrayStatus::Offline
+    };
     let _ = app.emit("core-state", connected);
+
     if let Some(tray) = app.try_state::<TrayItems>() {
-        let _ = tray.toggle.set_text(if connected {
-            "Отключить VPN"
-        } else {
-            "Подключить VPN"
+        let _ = tray.toggle.set_text(match status {
+            TrayStatus::Connected => "Отключить VPN",
+            TrayStatus::Offline | TrayStatus::Blocked => "Подключить VPN",
         });
-        let _ = tray.unblock.set_enabled(blocked);
-        if let Some(icon) = app.tray_by_id("main") {
-            let png: &[u8] = if connected {
-                include_bytes!("../icons/tray-on.png")
-            } else {
-                include_bytes!("../icons/tray-off.png")
-            };
-            if let Ok(image) = tauri::image::Image::from_bytes(png) {
-                let _ = icon.set_icon(Some(image));
+        let _ = tray
+            .unblock
+            .set_enabled(matches!(status, TrayStatus::Blocked));
+        if let Some(icon) = app.tray_by_id(TRAY_ID) {
+            if let Ok(image) = status.image() {
+                let _ = icon.set_icon_with_as_template(Some(image), cfg!(target_os = "macos"));
             }
-            let _ = icon.set_tooltip(Some(if connected {
-                "Tunly — защищено"
-            } else if blocked {
-                "Tunly — интернет заблокирован (kill switch)"
-            } else {
-                "Tunly — отключено"
-            }));
+            let _ = icon.set_tooltip(Some(status.tooltip()));
         }
     }
 }
@@ -507,80 +540,105 @@ fn set_connected(app: &AppHandle, connected: bool) {
 struct TrayItems {
     toggle: MenuItem<tauri::Wry>,
     unblock: MenuItem<tauri::Wry>,
+    action: tokio::sync::Mutex<()>,
 }
 
 fn show_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+    if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
     }
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let toggle = MenuItem::with_id(app, "toggle", "Подключить VPN", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "tray-show", "Открыть Tunly", true, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "tray-toggle", "Подключить VPN", true, None::<&str>)?;
     let unblock = MenuItem::with_id(
         app,
-        "unblock",
+        "tray-unblock",
         "Разблокировать интернет",
         false,
         None::<&str>,
     )?;
-    let show = MenuItem::with_id(app, "show", "Открыть Tunly", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", "Выход из Tunly", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
+            &show,
+            &PredefinedMenuItem::separator(app)?,
             &toggle,
             &unblock,
-            &show,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
     )?;
-    TrayIconBuilder::with_id("main")
-        .icon(tauri::image::Image::from_bytes(include_bytes!(
-            "../icons/tray-off.png"
-        ))?)
-        .tooltip("Tunly — отключено")
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(TrayStatus::Offline.image()?)
+        .icon_as_template(cfg!(target_os = "macos"))
+        .tooltip(TrayStatus::Offline.tooltip())
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        // macOS: обычный клик открывает меню строки меню. Windows: он открывает окно.
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "toggle" => {
+            "tray-show" => show_window(app),
+            "tray-toggle" | "tray-unblock" => {
+                let unblock = event.id.as_ref() == "tray-unblock";
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
+                    let tray = app.state::<TrayItems>();
+                    let Ok(_action) = tray.action.try_lock() else {
+                        return;
+                    };
                     let ctx = app.state::<AppCtx>();
-                    // При блокировке kill switch ядро работает, но VPN — нет.
-                    let connected =
-                        ctx.core.is_running().await && !ctx.blocked.load(Ordering::SeqCst);
-                    if connected {
+                    let blocked = ctx.blocked.load(Ordering::SeqCst);
+                    if unblock {
+                        if blocked {
+                            vpn_off(&app).await;
+                        }
+                    } else if ctx.core.is_running().await && !blocked {
                         vpn_off(&app).await;
-                    } else if let Err(e) = vpn_on(&app).await {
+                    } else if let Err(error) = vpn_on(&app).await {
+                        // Сохраняем ошибку на случай, если WebView ещё загружается.
+                        *ctx.startup_notice.lock().unwrap() = Some(error);
                         show_window(&app);
-                        let _ = app.emit("notice", e);
+                        let _ = app.emit("notice-pending", ());
                     }
                 });
             }
-            "unblock" => {
+            "tray-quit" => {
                 let app = app.clone();
-                tauri::async_runtime::spawn(async move { vpn_off(&app).await });
+                tauri::async_runtime::spawn(async move {
+                    let tray = app.state::<TrayItems>();
+                    let _action = tray.action.lock().await;
+                    vpn_off(&app).await;
+                    app.exit(0);
+                });
             }
-            "show" => show_window(app),
-            "quit" => app.exit(0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
+            if !cfg!(target_os = "macos")
+                && matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                )
             {
                 show_window(tray.app_handle());
             }
         })
         .build(app)?;
-    app.manage(TrayItems { toggle, unblock });
+    app.manage(TrayItems {
+        toggle,
+        unblock,
+        action: tokio::sync::Mutex::new(()),
+    });
     Ok(())
 }
 
@@ -930,9 +988,17 @@ pub fn run() {
                 blocked: AtomicBool::new(false),
                 no_ipv6: AtomicBool::new(false),
             });
-            setup_tray(app)?;
-            // При автозапуске с системой окно не показываем — живём в трее.
-            if !std::env::args().any(|a| a == autostart::HIDDEN_ARG) {
+            let tray_ready = match setup_tray(app) {
+                Ok(()) => true,
+                Err(error) => {
+                    let ctx = app.state::<AppCtx>();
+                    *ctx.startup_notice.lock().unwrap() =
+                        Some(format!("Не удалось создать значок Tunly.\n{error}"));
+                    false
+                }
+            };
+            // При автозапуске прячем окно только если его можно открыть из трея.
+            if !tray_ready || !std::env::args().any(|a| a == autostart::HIDDEN_ARG) {
                 show_window(app.handle());
             }
             let handle = app.handle().clone();
@@ -956,8 +1022,10 @@ pub fn run() {
         // Крестик прячет окно в трей: VPN продолжает работать. Выход — из меню трея.
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "main" && window.app_handle().tray_by_id(TRAY_ID).is_some() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![

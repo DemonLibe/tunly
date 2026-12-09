@@ -64,11 +64,14 @@ export function Import({ busy, run, initialText = "", onDone }: Props) {
         return false;
       }
       setCertHost(null);
-      setText("");
-      onDone();
+      if (report.added > 0) {
+        setText("");
+        onDone();
+      }
       if (report.errors.length) {
         throw `Добавлено серверов: ${report.added}. Пропущено:\n• ${report.errors.slice(0, 5).join("\n• ")}`;
       }
+      if (report.added === 0) throw "Эти серверы уже есть в списке.";
     }, "Серверы добавлены");
 
   return (
@@ -88,45 +91,33 @@ export function Import({ busy, run, initialText = "", onDone }: Props) {
       }}
     >
       <h2 className="page-title">Добавить сервер</h2>
-      <label className="label" htmlFor="import-text">
-        Ссылка, подписка или конфиг WireGuard
-      </label>
-      <textarea
-        id="import-text"
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        placeholder={
-          "vless:// trojan:// vmess:// ss://\nhysteria2:// tuic:// wireguard://\nhttps://panel.example.com/sub/…\n\nили содержимое .conf-файла"
-        }
-        rows={8}
-        spellCheck={false}
-        autoFocus
-      />
-      <div className="hints">
-        <div>
-          <b>Несколько ссылок</b> — по одной на строку
+      <div className="import-editor card">
+        <div className="toolbar import-tools">
+          <button onClick={paste}><ClipboardIcon size={18} />Вставить</button>
+          <button onClick={() => fileInput.current?.click()}><QrIcon size={18} />QR из картинки</button>
         </div>
-        <div>
-          <b>Ctrl+V</b> со скриншотом QR-кода
-        </div>
-        <div>
-          <b>Перетащите</b> картинку или .conf-файл в окно
+        <label className="label" htmlFor="import-text">
+          Ссылка, подписка или конфиг WireGuard
+        </label>
+        <textarea
+          id="import-text"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder={
+            "vless:// trojan:// vmess:// ss://\nhysteria2:// tuic:// wireguard://\nhttps://panel.example.com/sub/…\n\nили содержимое .conf-файла"
+          }
+          rows={8}
+          spellCheck={false}
+          autoFocus
+        />
+        <div className="toolbar import-submit">
+          <span className="muted small">По одной ссылке на строку</span>
+          <button className="primary" onClick={() => submit()} disabled={busy || !text.trim()}>
+            {busy ? "Добавляю…" : "Добавить"}
+          </button>
         </div>
       </div>
-
-      <div className="toolbar">
-        <button onClick={paste}>
-          <ClipboardIcon size={18} />
-          Вставить
-        </button>
-        <button onClick={() => fileInput.current?.click()}>
-          <QrIcon size={18} />
-          QR из картинки
-        </button>
-        <button className="primary" onClick={() => submit()} disabled={busy || !text.trim()}>
-          {busy ? "Добавляю…" : "Добавить"}
-        </button>
-      </div>
+      <p className="import-drop muted small">Перетащите изображение с QR-кодом или файл .conf в окно.</p>
       <input
         ref={fileInput}
         type="file"

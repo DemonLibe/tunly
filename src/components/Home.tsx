@@ -24,6 +24,7 @@ import {
   GaugeIcon,
   GlobeIcon,
   MoreIcon,
+  PlusIcon,
   PowerIcon,
   QrIcon,
   RefreshIcon,
@@ -106,21 +107,24 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
 
   if (state.profiles.length === 0) {
     return (
-      <div className="empty">
-        <div className="empty-art">
-          <GlobeIcon size={44} />
-        </div>
-        <h2>Добавьте первый сервер</h2>
-        <p className="muted">
-          Скопируйте ссылку на сервер или подписку и нажмите кнопку ниже. Можно и просто нажать Ctrl+V в этом окне.
-        </p>
-        <button className="primary big" onClick={onPaste} disabled={busy}>
-          <ClipboardIcon size={20} />
-          Вставить из буфера
-        </button>
-        <button className="link empty-more" onClick={goImport}>
-          QR-код, файл или ввод вручную
-        </button>
+      <div className="dashboard">
+        <section className="hero">
+          <div className="connection-dial" aria-hidden="true"><PowerIcon size={34} /></div>
+          <h1 className="status">Не подключено</h1>
+          <p className="status-sub">Для подключения нужен сервер.</p>
+        </section>
+        <section className="empty">
+          <div className="empty-art" aria-hidden="true"><GlobeIcon size={26} /></div>
+          <h2>Добавьте первый сервер</h2>
+          <p>Импортируйте ссылку на сервер или подписку, чтобы подключиться к VPN.</p>
+          <div className="empty-actions">
+            <button className="primary" onClick={onPaste} disabled={busy}>
+              <ClipboardIcon size={18} />
+              Вставить из буфера
+            </button>
+            <button className="link" onClick={goImport}>QR-код, файл или ввод вручную</button>
+          </div>
+        </section>
       </div>
     );
   }
@@ -164,30 +168,15 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
         : "Не подключено";
 
   return (
-    <>
-      <section className="hero">
-        <div className={`power-wrap ${state.connected ? "on" : ""} ${state.blocked ? "blocked" : ""} ${busy ? "busy" : ""}`}>
-          <span className="ring r1" />
-          <span className="ring r2" />
-          <button
-            className="power"
-            onClick={toggle}
-            disabled={busy}
-            aria-label={state.connected ? "Отключить" : "Подключить"}
-          >
-            <PowerIcon size={52} />
-          </button>
-        </div>
-        <div className="status">{statusText}</div>
-        <div className="status-sub">
-          {state.connected && connectedSince ? (
-            <Timer since={connectedSince} />
-          ) : state.blocked ? (
-            "VPN отключился. Kill switch закрыл доступ в интернет."
-          ) : (
-            "Нажмите, чтобы подключиться"
-          )}
-        </div>
+    <div className="dashboard">
+      <section className={`hero ${state.connected ? "on" : ""} ${state.blocked ? "blocked" : ""}`}>
+        <div className="connection-dial" aria-hidden="true"><PowerIcon size={34} /></div>
+        <h1 className="status">{statusText}</h1>
+        {state.connected && connectedSince && <Timer since={connectedSince} />}
+        {state.blocked && <p className="status-sub">Kill switch закрыл доступ в интернет.</p>}
+        <button className="power" onClick={toggle} disabled={busy}>
+          {state.connected ? "Отключить" : "Подключить"}
+        </button>
         {state.blocked && (
           <button className="unblock" disabled={busy} onClick={() => run(() => api.disconnect())}>
             Разблокировать интернет
@@ -218,142 +207,147 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
         )}
       </section>
 
-      <section className="current card">
-        {selectedProfile ? (
-          <>
-            <Badge name={selectedProfile.name} />
-            <div className="grow">
-              <div className="caption">Сервер</div>
-              <div className="title">{countryOf(selectedProfile.name).label}</div>
-            </div>
-          </>
-        ) : (
-          <>
-            <span className="badge auto">
-              <BoltIcon size={18} />
-            </span>
-            <div className="grow">
-              <div className="caption">Сервер</div>
-              <div className="title">{autoTitle(state, traffic?.current)}</div>
-            </div>
-          </>
-        )}
-        <div className="current-actions">
-          <button className="icon-btn" onClick={measure} disabled={pinging} title="Проверить задержку серверов">
-            <span className={pinging ? "spin" : ""}>
-              <GaugeIcon size={18} />
-            </span>
+      <section className="server-library" aria-label="Серверы">
+        <div className="server-library-heading">
+          <h2>Серверы</h2>
+          <button className="icon-btn" onClick={goImport} aria-label="Добавить сервер">
+            <PlusIcon size={19} />
           </button>
         </div>
-      </section>
-      {pingError && (
-        <div className="alert error" onClick={() => setPingError(null)}>
-          {pingError}
-        </div>
-      )}
-
-      {state.profiles.length >= TOOLS_FROM && (
-        <div className="list-tools">
-          <label className="search">
-            <SearchIcon size={16} />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Поиск сервера"
-              spellCheck={false}
-            />
-          </label>
-          <button
-            className={`icon-btn ${sortByPing ? "active" : ""}`}
-            title={sortByPing ? "Сортировка: сначала быстрые" : "Сортировать по задержке"}
-            aria-pressed={sortByPing}
-            onClick={() => {
-              localStorage.setItem(SORT_KEY, sortByPing ? "0" : "1");
-              setSortByPing(!sortByPing);
-            }}
-          >
-            <SortIcon size={18} />
-          </button>
-        </div>
-      )}
-
-      {!needle && (
-        <ul className="servers">
-          <li className={isSelected({ kind: "auto" }) ? "selected" : ""}>
-            <div className="row" onClick={() => !busy && choose({ kind: "auto" })}>
+        <section className="current card">
+          {selectedProfile ? (
+            <>
+              <Badge name={selectedProfile.name} />
+              <div className="grow">
+                <div className="caption">Сервер</div>
+                <div className="title">{countryOf(selectedProfile.name).label}</div>
+              </div>
+            </>
+          ) : (
+            <>
               <span className="badge auto">
                 <BoltIcon size={18} />
               </span>
               <div className="grow">
-                <div className="name">Авто</div>
-                <div className="meta">Лучший из {state.profiles.length} · проверка каждые 3 мин</div>
+                <div className="caption">Сервер</div>
+                <div className="title">{autoTitle(state, traffic?.current)}</div>
               </div>
-              <span className="radio" />
-            </div>
-          </li>
-        </ul>
-      )}
-
-      {nothingFound && <p className="muted not-found">По запросу «{query.trim()}» ничего не найдено.</p>}
-
-      {groups.map((g) => (
-        <section key={g.sub?.id ?? "manual"}>
-          <div className="group-title">
-            <span className="grow">{g.title}</span>
-            {g.sub && (
-              <>
-                <button
-                  className="link"
-                  disabled={busy}
-                  title="Обновить подписки"
-                  onClick={() =>
-                    run(async () => {
-                      const errors = await api.refreshSubscriptions();
-                      if (errors.length) throw errors.join("\n");
-                    }, "Подписки обновлены")
-                  }
-                >
-                  <RefreshIcon size={14} />
-                  Обновить
-                </button>
-                <ConfirmButton
-                  className="link danger"
-                  confirmLabel="Точно удалить?"
-                  onConfirm={() => run(() => api.deleteSubscription(g.sub!.id))}
-                >
-                  Удалить
-                </ConfirmButton>
-              </>
-            )}
+            </>
+          )}
+          <div className="current-actions">
+            <button className="icon-btn" onClick={measure} disabled={pinging} title="Проверить задержку серверов">
+              <span className={pinging ? "spin" : ""}>
+                <GaugeIcon size={18} />
+              </span>
+            </button>
           </div>
-          {g.sub && <SubscriptionInfo sub={g.sub} />}
-          <ul className="servers">
-            {g.items.map((p) => (
-              <ServerRow
-                key={p.id}
-                profile={p}
-                selected={isSelected({ kind: "profile", id: p.id })}
-                open={openId === p.id}
-                ping={<Ping value={pings[p.id]} pending={pinging && !(p.id in pings)} />}
-                onSelect={() => !busy && choose({ kind: "profile", id: p.id })}
-                onToggle={() => setOpenId(openId === p.id ? null : p.id)}
-                onRename={(name) => run(() => api.renameProfile(p.id, name))}
-                onCopy={() => copyLink(p)}
-                onQr={() => setQrFor(p)}
-                onDelete={() => run(() => api.deleteProfile(p.id))}
-              />
-            ))}
-          </ul>
         </section>
-      ))}
+        {pingError && (
+          <div className="alert error" onClick={() => setPingError(null)}>
+            {pingError}
+          </div>
+        )}
 
-      <footer className="credits">
-        Tunly {__APP_VERSION__} · Разработано Sponjik, Wdloona и Claude
-      </footer>
+        {state.profiles.length >= TOOLS_FROM && (
+          <div className="list-tools">
+            <label className="search">
+              <SearchIcon size={16} />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Поиск сервера"
+                spellCheck={false}
+              />
+            </label>
+            <button
+              className={`icon-btn ${sortByPing ? "active" : ""}`}
+              title={sortByPing ? "Сортировка: сначала быстрые" : "Сортировать по задержке"}
+              aria-pressed={sortByPing}
+              onClick={() => {
+                localStorage.setItem(SORT_KEY, sortByPing ? "0" : "1");
+                setSortByPing(!sortByPing);
+              }}
+            >
+              <SortIcon size={18} />
+            </button>
+          </div>
+        )}
+
+        {!needle && (
+          <ul className="servers">
+            <li className={isSelected({ kind: "auto" }) ? "selected" : ""}>
+              <div className="row" onClick={() => !busy && choose({ kind: "auto" })}>
+                <span className="badge auto">
+                  <BoltIcon size={18} />
+                </span>
+                <div className="grow">
+                  <div className="name">Авто</div>
+                  <div className="meta">Лучший из {state.profiles.length} · проверка каждые 3 мин</div>
+                </div>
+                <span className="radio" />
+              </div>
+            </li>
+          </ul>
+        )}
+
+        {nothingFound && <p className="muted not-found">По запросу «{query.trim()}» ничего не найдено.</p>}
+
+        {groups.map((g) => (
+          <section key={g.sub?.id ?? "manual"}>
+            <div className="group-title">
+              <span className="grow">{g.title}</span>
+              {g.sub && (
+                <>
+                  <button
+                    className="link"
+                    disabled={busy}
+                    title="Обновить подписки"
+                    onClick={() =>
+                      run(async () => {
+                        const errors = await api.refreshSubscriptions();
+                        if (errors.length) throw errors.join("\n");
+                      }, "Подписки обновлены")
+                    }
+                  >
+                    <RefreshIcon size={14} />
+                    Обновить
+                  </button>
+                  <ConfirmButton
+                    className="link danger"
+                    confirmLabel="Точно удалить?"
+                    onConfirm={() => run(() => api.deleteSubscription(g.sub!.id))}
+                  >
+                    Удалить
+                  </ConfirmButton>
+                </>
+              )}
+            </div>
+            {g.sub && <SubscriptionInfo sub={g.sub} />}
+            <ul className="servers">
+              {g.items.map((p) => (
+                <ServerRow
+                  key={p.id}
+                  profile={p}
+                  selected={isSelected({ kind: "profile", id: p.id })}
+                  open={openId === p.id}
+                  ping={<Ping value={pings[p.id]} pending={pinging && !(p.id in pings)} />}
+                  onSelect={() => !busy && choose({ kind: "profile", id: p.id })}
+                  onToggle={() => setOpenId(openId === p.id ? null : p.id)}
+                  onRename={(name) => run(() => api.renameProfile(p.id, name))}
+                  onCopy={() => copyLink(p)}
+                  onQr={() => setQrFor(p)}
+                  onDelete={() => run(() => api.deleteProfile(p.id))}
+                />
+              ))}
+            </ul>
+          </section>
+        ))}
+
+      </section>
 
       {qrFor && <QrModal profile={qrFor} onCopy={() => copyLink(qrFor)} onClose={() => setQrFor(null)} />}
-    </>
+    </div>
   );
 }
 
