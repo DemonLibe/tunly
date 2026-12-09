@@ -23,6 +23,7 @@ export type Run = (action: () => Promise<unknown>, success?: string) => Promise<
 
 export default function App() {
   const [state, setState] = useState<AppState | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("home");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
@@ -46,12 +47,20 @@ export default function App() {
     if (n?.kind === "info") noticeTimer.current = window.setTimeout(() => setNotice(null), 3000);
   }, []);
 
-  useEffect(() => {
-    const startupNotice = () =>
-      api.takeStartupNotice().then((text) => text && show({ kind: "error", text }));
+  const startupNotice = useCallback(async () => {
+    const text = await api.takeStartupNotice();
+    if (text) show({ kind: "error", text });
+  }, [show]);
+
+  const load = useCallback(() => {
+    setLoadError(null);
     refresh()
-      .then(startupNotice)
+      .then(startupNotice, (e) => setLoadError(errorText(e)))
       .catch((e) => show({ kind: "error", text: errorText(e) }));
+  }, [refresh, show, startupNotice]);
+
+  useEffect(() => {
+    load();
     const unlisteners = [
       // Состояние меняется и из трея, и при автопереподключении.
       listen<boolean>("core-state", () => refresh()),
@@ -73,7 +82,7 @@ export default function App() {
     return () => {
       unlisteners.forEach((u) => u.then((f) => f()));
     };
-  }, [refresh, show]);
+  }, [load, refresh, show, startupNotice]);
 
   /** Выполняет действие, показывает ошибку и перечитывает состояние. */
   const run = useCallback<Run>(
@@ -147,15 +156,30 @@ export default function App() {
     return () => window.removeEventListener("paste", onPaste);
   }, [quickImport]);
 
-  if (!state) return <div className="splash" />;
+  if (!state) {
+    return (
+      <main className="splash">
+        <div className="content">
+          {loadError !== null ? (
+            <>
+              <div className="alert error" role="alert">
+                Не удалось загрузить состояние Tunly. {loadError}
+              </div>
+              <button onClick={load}>Повторить</button>
+            </>
+          ) : (
+            <p className="muted" role="status">Загрузка Tunly…</p>
+          )}
+        </div>
+      </main>
+    );
+  }
 
   return (
-    <div className={`app ${state.connected ? "is-on" : ""} ${state.blocked ? "is-blocked" : ""}`}>
-      <div className="backdrop" aria-hidden />
-
+    <div className="app">
       <header className="header">
         <div className="brand">
-          <img src="/logo.svg" alt="" width={26} height={26} />
+          <img src="/logo.svg" alt="" width={34} height={34} />
           Tunly
         </div>
         <div className={`pill ${state.connected ? "on" : ""} ${state.blocked ? "blocked" : ""}`}>
@@ -163,6 +187,20 @@ export default function App() {
           {state.connected ? "Защищено" : state.blocked ? "Заблокировано" : "Отключено"}
         </div>
       </header>
+
+      <nav className="navigation" aria-label="Разделы Tunly">
+        {TABS.map(({ id, label, icon: TabIcon }) => (
+          <button
+            key={id}
+            className={tab === id ? "active" : ""}
+            aria-current={tab === id ? "page" : undefined}
+            onClick={() => setTab(id)}
+          >
+            <TabIcon size={22} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
 
       {notice && (
         <div className={`toast ${notice.kind}`} onClick={() => setNotice(null)} role="status" title="Нажмите, чтобы скрыть">
@@ -196,23 +234,9 @@ export default function App() {
         )}
         {tab === "routing" && <Routing state={state} busy={busy} run={run} reconnectIfNeeded={reconnectIfNeeded} />}
         {tab === "settings" && (
-          <Settings
-            state={state}
-            run={run}
-            notify={(text) => show({ kind: "info", text })}
-            reconnectIfNeeded={reconnectIfNeeded}
-          />
+          <Settings state={state} run={run} reconnectIfNeeded={reconnectIfNeeded} />
         )}
       </main>
-
-      <nav className="tabbar">
-        {TABS.map(({ id, label, icon: TabIcon }) => (
-          <button key={id} className={tab === id ? "active" : ""} onClick={() => setTab(id)}>
-            <TabIcon size={22} />
-            <span>{label}</span>
-          </button>
-        ))}
-      </nav>
     </div>
   );
 }

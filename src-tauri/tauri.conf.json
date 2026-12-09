@@ -14,8 +14,8 @@
       {
         "label": "main",
         "title": "Tunly",
-        "width": 440,
-        "height": 760,
+        "width": 960,
+        "height": 700,
         "minWidth": 380,
         "minHeight": 560,
         "visible": false

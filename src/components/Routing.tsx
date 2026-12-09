@@ -120,63 +120,68 @@ export function Routing({ state, busy, run, reconnectIfNeeded }: Props) {
       <p className="muted small page-hint">
         Изменения сохраняются автоматически{state.connected ? " и применяются при выходе с этой вкладки" : ""}.
       </p>
-      <div className="segmented">
-        <button className={mode === "bypass" ? "active" : ""} onClick={() => edit(setMode)("bypass")}>
-          Всё через VPN, кроме…
-        </button>
-        <button className={mode === "only" ? "active" : ""} onClick={() => edit(setMode)("only")}>
-          Только выбранное
-        </button>
-      </div>
-      <p className="muted small">
-        Сайты, IP-адреса и приложения из полей ниже {listed}. Локальная сеть всегда идёт напрямую.
-      </p>
+      <div className="routing-layout">
+        <section className="route-editor card" aria-label="Правила маршрутизации">
+          <div className="segmented">
+            <button className={mode === "bypass" ? "active" : ""} onClick={() => edit(setMode)("bypass")}>
+              Всё через VPN, кроме…
+            </button>
+            <button className={mode === "only" ? "active" : ""} onClick={() => edit(setMode)("only")}>
+              Только выбранное
+            </button>
+          </div>
+          <p className="muted small">
+            Сайты, IP-адреса и приложения из полей ниже {listed}. Локальная сеть всегда идёт напрямую.
+          </p>
 
-      {mode === "bypass" && (
-        <label className="switch card">
-          <input type="checkbox" role="switch" checked={directRu} onChange={(e) => edit(setDirectRu)(e.target.checked)} />
-          <span>
-            Российские сайты напрямую
-            <span className="muted small"> — .ru, .рф, а также списки geosite/geoip (Госуслуги, банки и т. п.)</span>
-          </span>
-        </label>
-      )}
+          {mode === "bypass" && (
+            <label className="switch card">
+              <input type="checkbox" role="switch" checked={directRu} onChange={(e) => edit(setDirectRu)(e.target.checked)} />
+              <span>
+                Российские сайты напрямую
+                <span className="muted small"> — .ru, .рф, а также списки geosite/geoip (Госуслуги, банки и т. п.)</span>
+              </span>
+            </label>
+          )}
 
-      <section className="iplist card">
-        <div className="iplist-head">
-          <div>
-            <div className="label">Заблокированные ресурсы</div>
-            <div className="muted small">
-              Списки iplist.opencck.org — всегда через VPN, в любом режиме. Обновляются раз в сутки.
+          <Field label="Сайты" hint="youtube.com — вместе со всеми поддоменами" value={domains} onChange={edit(setDomains)} />
+          <Field label="IP-адреса и подсети" hint="1.2.3.4 или 10.0.0.0/8" value={ips} onChange={edit(setIps)} />
+          <Field
+            label="Приложения"
+            hint="Имя процесса: telegram.exe, firefox, Discord"
+            value={apps}
+            onChange={edit(setApps)}
+          />
+
+        </section>
+        <section className="iplist card">
+          <div className="iplist-head">
+            <div>
+              <div className="label">Заблокированные ресурсы</div>
+              <div className="muted small">
+                Списки iplist.opencck.org — всегда через VPN, в любом режиме. Обновляются раз в сутки.
+              </div>
             </div>
           </div>
-        </div>
-        <div className="chips">
-          {IPLIST_GROUPS.map((g) => (
-            <button
-              key={g.id}
-              className={`chip-toggle ${groups.includes(g.id) ? "on" : ""}`}
-              onClick={() => toggleGroup(g.id)}
-              title={g.hint}
-              aria-pressed={groups.includes(g.id)}
-            >
-              {g.label}
-            </button>
-          ))}
-        </div>
-        <button className="link" onClick={applyPreset}>
-          Настроить «VPN только для заблокированного» — остальное напрямую
-        </button>
-      </section>
+          <div className="chips">
+            {IPLIST_GROUPS.map((g) => (
+              <button
+                key={g.id}
+                className={`chip-toggle ${groups.includes(g.id) ? "on" : ""}`}
+                onClick={() => toggleGroup(g.id)}
+                title={g.hint}
+                aria-pressed={groups.includes(g.id)}
+              >
+                {g.label}
+              </button>
+            ))}
+          </div>
+          <button className="link" onClick={applyPreset}>
+            Настроить «VPN только для заблокированного» — остальное напрямую
+          </button>
+        </section>
 
-      <Field label="Сайты" hint="youtube.com — вместе со всеми поддоменами" value={domains} onChange={edit(setDomains)} />
-      <Field label="IP-адреса и подсети" hint="1.2.3.4 или 10.0.0.0/8" value={ips} onChange={edit(setIps)} />
-      <Field
-        label="Приложения"
-        hint="Имя процесса: telegram.exe, firefox, Discord"
-        value={apps}
-        onChange={edit(setApps)}
-      />
+      </div>
 
       {rejected.length > 0 && (
         <div className="alert warn">

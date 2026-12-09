@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
+import type { Run } from "../App";
 import { CopyIcon } from "../icons";
 
 const MAX_LINES = 500;
 
 /** Сообщения sing-box. Нужен для разбора проблем: журнал можно скопировать и отправить. */
-export function Logs({ notify }: { notify: (text: string) => void }) {
+export function Logs({ run }: { run: Run }) {
   const [lines, setLines] = useState<string[]>([]);
   const box = useRef<HTMLPreElement>(null);
 
@@ -28,7 +29,7 @@ export function Logs({ notify }: { notify: (text: string) => void }) {
   }
   return (
     <div className="logs">
-      <button onClick={() => api.writeClipboard(lines.join("\n")).then(() => notify("Журнал скопирован"))}>
+      <button onClick={() => run(() => api.writeClipboard(lines.join("\n")), "Журнал скопирован")}>
         <CopyIcon size={16} />
         Скопировать журнал
       </button>
