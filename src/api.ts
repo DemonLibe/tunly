@@ -20,6 +20,27 @@ export interface Stats {
   current: string | null;
 }
 
+export interface ActiveConnection {
+  id: string;
+  metadata: {
+    destinationIP: string;
+    destinationPort: string;
+    host: string;
+    network: string;
+    processPath: string;
+  };
+  upload: number;
+  download: number;
+  chains: string[];
+  rule: string;
+}
+
+export interface ConnectionsSnapshot {
+  uploadTotal: number;
+  downloadTotal: number;
+  connections: ActiveConnection[];
+}
+
 export interface Profile {
   id: string;
   name: string;
@@ -55,6 +76,7 @@ export interface IpInfo {
 export interface Subscription {
   id: string;
   name: string;
+  customName?: string;
   url: string;
   /** Секунды Unix. */
   updatedAt: number;
@@ -98,7 +120,8 @@ export interface ImportReport {
 export const api = {
   getState: () => invoke<AppState>("get_state"),
   importText: (text: string, insecure = false) => invoke<ImportReport>("import_text", { text, insecure }),
-  refreshSubscriptions: () => invoke<string[]>("refresh_subscriptions"),
+  refreshSubscription: (id: string) => invoke<string[]>("refresh_subscriptions", { id }),
+  renameSubscription: (id: string, name: string) => invoke<void>("rename_subscription", { id, name }),
   deleteProfile: (id: string) => invoke<void>("delete_profile", { id }),
   deleteSubscription: (id: string) => invoke<void>("delete_subscription", { id }),
   select: (selection: Selection) => invoke<void>("select", { selection }),
@@ -110,6 +133,8 @@ export const api = {
   disconnect: () => invoke<void>("disconnect"),
   getLogs: () => invoke<string[]>("get_logs"),
   stats: () => invoke<Stats | null>("stats"),
+  getConnections: () => invoke<ConnectionsSnapshot | null>("get_connections"),
+  closeConnection: (id: string) => invoke<void>("close_connection", { id }),
   setSettings: (settings: AppSettings) => invoke<void>("set_settings", { settings }),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   renameProfile: (id: string, name: string) => invoke<void>("rename_profile", { id, name }),

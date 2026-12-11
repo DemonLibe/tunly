@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
@@ -40,6 +40,7 @@ struct AppCtx {
     /// иначе могут запускать sing-box одновременно.
     start_lock: tokio::sync::Mutex<()>,
     probe_lock: tokio::sync::Mutex<()>,
+    subscription_refresh_lock: tokio::sync::Mutex<()>,
     unavailable_servers: Mutex<HashSet<String>>,
     /// Ошибка автоподключения при запуске: интерфейс забирает её, когда загрузится.
     startup_notice: Mutex<Option<String>>,
@@ -248,6 +249,7 @@ async fn import_text(
         && !text.contains(char::is_whitespace);
 
     if is_subscription_url {
+        let _refresh = ctx.subscription_refresh_lock.lock().await;
         let insecure = insecure.unwrap_or(false);
         let device_id = ctx.store.lock().unwrap().device_id.clone();
         let fetched = net::fetch_subscription(text, insecure, &device_id).await?;
@@ -276,42 +278,61 @@ async fn import_text(
 }
 
 #[tauri::command]
-async fn refresh_subscriptions(app: AppHandle) -> Result<Vec<String>, String> {
-    refresh_subs(&app, None).await
+async fn refresh_subscriptions(app: AppHandle, id: Option<String>) -> Result<Vec<String>, String> {
+    refresh_subs(&app, id.as_deref(), None).await
+}
+
+#[tauri::command]
+fn rename_subscription(app: AppHandle, id: String, name: String) -> Result<(), String> {
+    app.state::<AppCtx>()
+        .update(|store| store.rename_subscription(&id, &name))??;
+    refresh_tray_servers(&app);
+    Ok(())
 }
 
 /// Обновляет подписки; с `older_than` — только те, что давно не обновлялись.
 async fn refresh_subs(
     app: &AppHandle,
+    id: Option<&str>,
     older_than: Option<Duration>,
 ) -> Result<Vec<String>, String> {
     let ctx = app.state::<AppCtx>();
+    let _refresh = ctx.subscription_refresh_lock.lock().await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let subs: Vec<(String, bool)> = ctx
+    let subs: Vec<(String, String, bool)> = ctx
         .store
         .lock()
         .unwrap()
         .subscriptions
         .iter()
+        .filter(|s| id.is_none_or(|id| s.id == id))
         .filter(|s| older_than.is_none_or(|age| now.saturating_sub(s.updated_at) >= age.as_secs()))
-        .map(|s| (s.url.clone(), s.insecure))
+        .map(|s| (s.id.clone(), s.url.clone(), s.insecure))
         .collect();
     if subs.is_empty() {
-        return Ok(vec![]);
+        return if id.is_some() {
+            Err("Подписка больше не существует".into())
+        } else {
+            Ok(vec![])
+        };
     }
     let device_id = ctx.store.lock().unwrap().device_id.clone();
     let results = futures::future::join_all(
         subs.iter()
-            .map(|(u, insecure)| net::fetch_subscription(u, *insecure, &device_id)),
+            .map(|(_, url, insecure)| net::fetch_subscription(url, *insecure, &device_id)),
     )
     .await;
 
     let mut errors = Vec::new();
     ctx.update(|store| {
-        for ((url, insecure), result) in subs.iter().zip(results) {
+        for ((id, url, insecure), result) in subs.iter().zip(results) {
+            // Подписку могли удалить, пока сервер отвечал.
+            if !store.subscriptions.iter().any(|sub| &sub.id == id) {
+                continue;
+            }
             // Отказ провайдера (одни заглушки) не должен стирать рабочие серверы.
             let parsed = result.and_then(|f| {
                 let profiles = real_servers(parse_import(&f.body).0, f.denial.as_deref())?;
@@ -340,7 +361,7 @@ async fn refresh_subs(
 async fn auto_refresh_subscriptions(app: AppHandle) {
     const EVERY: Duration = Duration::from_secs(12 * 60 * 60);
     loop {
-        if let Err(e) = refresh_subs(&app, Some(EVERY)).await {
+        if let Err(e) = refresh_subs(&app, None, Some(EVERY)).await {
             eprintln!("автообновление подписок: {e}");
         }
         tokio::time::sleep(Duration::from_secs(30 * 60)).await;
@@ -621,7 +642,7 @@ fn tray_server_groups<'a>(
     let mut indexes = HashMap::new();
     for subscription in &store.subscriptions {
         indexes.insert(subscription.id.as_str(), groups.len());
-        groups.push(group(subscription.name.as_str()));
+        groups.push(group(subscription.display_name()));
     }
     for profile in &store.profiles {
         let index = profile
@@ -1139,6 +1160,81 @@ async fn stats(ctx: State<'_, AppCtx>) -> Result<Option<Stats>, String> {
     }))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionsSnapshot {
+    upload_total: u64,
+    download_total: u64,
+    connections: Vec<ActiveConnection>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ActiveConnection {
+    id: String,
+    metadata: ConnectionMetadata,
+    upload: u64,
+    download: u64,
+    chains: Vec<String>,
+    rule: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionMetadata {
+    #[serde(rename = "destinationIP")]
+    destination_ip: String,
+    destination_port: String,
+    host: String,
+    network: String,
+    process_path: String,
+}
+
+async fn connection_request(
+    session: Session,
+    method: reqwest::Method,
+    path: &str,
+) -> Result<reqwest::Response, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|error| error.to_string())?
+        .request(method, format!("http://{}{path}", session.controller))
+        .bearer_auth(session.secret)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("Не удалось получить ответ от sing-box: {error}"))
+}
+
+#[tauri::command]
+async fn get_connections(ctx: State<'_, AppCtx>) -> Result<Option<ConnectionsSnapshot>, String> {
+    let Some(session) = ctx.session.lock().unwrap().clone() else {
+        return Ok(None);
+    };
+    let response = connection_request(session, reqwest::Method::GET, "/connections").await?;
+    let body = response.bytes().await.map_err(|error| error.to_string())?;
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|error| format!("Не удалось прочитать список соединений: {error}"))
+}
+
+#[tauri::command]
+async fn close_connection(ctx: State<'_, AppCtx>, id: String) -> Result<(), String> {
+    // Только UUID из списка соединений может стать частью URL контроллера.
+    let id = uuid::Uuid::parse_str(&id).map_err(|_| "Неверный ID соединения".to_string())?;
+    let session = ctx.session.lock().unwrap().clone();
+    if let Some(session) = session {
+        connection_request(
+            session,
+            reqwest::Method::DELETE,
+            &format!("/connections/{id}"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn get_logs(ctx: State<'_, AppCtx>) -> Vec<String> {
     ctx.core.recent_logs(500)
@@ -1223,6 +1319,7 @@ pub fn run() {
                 reconnect_attempts: AtomicU32::new(0),
                 start_lock: tokio::sync::Mutex::new(()),
                 probe_lock: tokio::sync::Mutex::new(()),
+                subscription_refresh_lock: tokio::sync::Mutex::new(()),
                 unavailable_servers: Mutex::new(HashSet::new()),
                 startup_notice: Mutex::new(None),
                 blocked: AtomicBool::new(false),
@@ -1272,6 +1369,7 @@ pub fn run() {
             get_state,
             import_text,
             refresh_subscriptions,
+            rename_subscription,
             delete_profile,
             delete_subscription,
             select,
@@ -1282,6 +1380,8 @@ pub fn run() {
             disconnect,
             stats,
             get_logs,
+            get_connections,
+            close_connection,
             set_settings,
             set_autostart,
             rename_profile,

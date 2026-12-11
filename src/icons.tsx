@@ -149,3 +149,9 @@ export const CloseIcon = ({ size }: P) => (
     <path d="M6 6l12 12M18 6 6 18" />
   </Icon>
 );
+
+export const ConnectionsIcon = ({ size }: P) => (
+  <Icon size={size}>
+    <path d="M3 12h4l3-7 4 14 3-7h4" />
+  </Icon>
+);

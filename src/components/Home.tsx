@@ -88,6 +88,7 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
     });
   }
 
+  const [subscriptionDraft, setSubscriptionDraft] = useState<{ id: string; name: string } | null>(null);
   /** Сервер, у которого раскрыты действия. */
   const [openId, setOpenId] = useState<string | null>(null);
   const [qrFor, setQrFor] = useState<Profile | null>(null);
@@ -177,7 +178,7 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
   const allGroups: { title: string; sub?: Subscription; items: Profile[] }[] = [
     { title: "Мои серверы", items: visible(state.profiles.filter((p) => !p.subscriptionId)) },
     ...state.subscriptions.map((s) => ({
-      title: s.name,
+      title: s.customName ?? s.name,
       sub: s,
       items: visible(state.profiles.filter((p) => p.subscriptionId === s.id)),
     })),
@@ -347,16 +348,21 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
                     <button
                       className="link"
                       disabled={busy}
-                      title="Обновить подписки"
+                      title="Обновить подписку"
                       onClick={() =>
                         run(async () => {
-                          const errors = await api.refreshSubscriptions();
+                          const errors = await api.refreshSubscription(subscription.id);
                           if (errors.length) throw errors.join("\n");
-                        }, "Подписки обновлены")
+                        }, "Подписка обновлена")
                       }
                     >
                       <RefreshIcon size={14} />
                       Обновить
+                    </button>
+                    <button className="icon-btn ghost" disabled={busy} type="button"
+                      title="Переименовать подписку" aria-label="Переименовать подписку"
+                      onClick={() => setSubscriptionDraft({ id: subscription.id, name: subscription.customName ?? "" })}>
+                      <EditIcon size={16} />
                     </button>
                     <ConfirmButton
                       className="link danger"
@@ -368,6 +374,27 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
                   </>
                 )}
               </div>
+              {subscription && subscriptionDraft?.id === subscription.id && (
+                <form className="subscription-rename" onSubmit={(event) => {
+                  event.preventDefault();
+                  void run(async () => {
+                    await api.renameSubscription(subscription.id, subscriptionDraft.name);
+                    setSubscriptionDraft(null);
+                  });
+                }}>
+                  <label>
+                    <span className="small">Название подписки</span>
+                    <input autoFocus disabled={busy} value={subscriptionDraft.name} maxLength={80}
+                      placeholder={subscription.name}
+                      onChange={(event) => setSubscriptionDraft({ id: subscription.id, name: event.target.value })} />
+                  </label>
+                  <span className="muted small">Пустое поле возвращает название провайдера.</span>
+                  <div className="subscription-rename-actions">
+                    <button type="submit" className="primary" disabled={busy}>Сохранить</button>
+                    <button type="button" disabled={busy} onClick={() => setSubscriptionDraft(null)}>Отмена</button>
+                  </div>
+                </form>
+              )}
               {subscription && <SubscriptionInfo sub={subscription} />}
               <div id={listId} hidden={!expanded}>
                 <ul className="servers">

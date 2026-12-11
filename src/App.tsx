@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, AppState, errorText, looksImportable, UNTRUSTED_CERT } from "./api";
+import { Connections } from "./components/Connections";
 import { Home } from "./components/Home";
 import { Import } from "./components/Import";
 import { Routing } from "./components/Routing";
 import { Settings } from "./components/Settings";
-import { GearIcon, HomeIcon, PlusIcon, RouteIcon } from "./icons";
+import { ConnectionsIcon, GearIcon, HomeIcon, PlusIcon, RouteIcon } from "./icons";
 import { applyTheme } from "./theme";
 
-type Tab = "home" | "import" | "routing" | "settings";
+type Tab = "home" | "import" | "routing" | "connections" | "settings";
 
 const TABS = [
   { id: "home", label: "VPN", icon: HomeIcon },
   { id: "import", label: "Добавить", icon: PlusIcon },
   { id: "routing", label: "Маршруты", icon: RouteIcon },
+  { id: "connections", label: "Соединения", icon: ConnectionsIcon },
   { id: "settings", label: "Настройки", icon: GearIcon },
 ] as const;
 
@@ -233,6 +235,7 @@ export default function App() {
           />
         )}
         {tab === "routing" && <Routing state={state} busy={busy} run={run} reconnectIfNeeded={reconnectIfNeeded} />}
+        {tab === "connections" && <Connections connected={state.connected} />}
         {tab === "settings" && (
           <Settings state={state} run={run} reconnectIfNeeded={reconnectIfNeeded} />
         )}

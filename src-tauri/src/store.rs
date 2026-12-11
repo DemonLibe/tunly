@@ -22,6 +22,8 @@ pub enum Selection {
 pub struct Subscription {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
     pub url: String,
     /// Время последнего обновления, секунды Unix.
     pub updated_at: u64,
@@ -31,6 +33,12 @@ pub struct Subscription {
     /// Расход трафика и срок действия, если панель их сообщает.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<SubscriptionUsage>,
+}
+
+impl Subscription {
+    pub fn display_name(&self) -> &str {
+        self.custom_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// Заголовок `subscription-userinfo` (Marzban, 3x-ui, Remnawave и др.).
@@ -227,6 +235,7 @@ impl Store {
                 let sub = Subscription {
                     id: new_id(),
                     name: title.unwrap_or_else(|| host_of(url)),
+                    custom_name: None,
                     url: url.to_string(),
                     updated_at: now(),
                     insecure,
@@ -250,6 +259,17 @@ impl Store {
         self.profiles.extend(profiles);
         self.fix_selection();
         count
+    }
+
+    pub fn rename_subscription(&mut self, id: &str, name: &str) -> Result<(), String> {
+        let subscription = self
+            .subscriptions
+            .iter_mut()
+            .find(|sub| sub.id == id)
+            .ok_or_else(|| "Подписка больше не существует".to_string())?;
+        let name = name.trim();
+        subscription.custom_name = (!name.is_empty()).then(|| name.to_owned());
+        Ok(())
     }
 
     pub fn remove_subscription(&mut self, id: &str) {
@@ -333,6 +353,22 @@ mod tests {
 
     fn link(n: u16) -> Profile {
         parse_link(&format!("vless://id@h{n}.example:443#S{n}")).unwrap()
+    }
+
+    #[test]
+    fn subscription_alias_survives_refresh_and_reload() {
+        let url = "https://sub.example/x";
+        let mut store = Store::default();
+        store.upsert_subscription(url, None, false, vec![link(1)]);
+        let id = store.subscriptions[0].id.clone();
+        store.rename_subscription(&id, "  Работа  ").unwrap();
+        store.upsert_subscription(url, Some("Провайдер".into()), false, vec![link(1)]);
+        let data = serde_json::to_value(store).unwrap();
+        let (mut restored, skipped) = Store::from_value(&data);
+        assert_eq!(skipped, 0);
+        assert_eq!(restored.subscriptions[0].display_name(), "Работа");
+        restored.rename_subscription(&id, " ").unwrap();
+        assert_eq!(restored.subscriptions[0].display_name(), "Провайдер");
     }
 
     #[test]
