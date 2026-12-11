@@ -116,8 +116,9 @@ struct ImportReport {
 #[tauri::command]
 async fn get_state(app: AppHandle, ctx: State<'_, AppCtx>) -> Result<StateView, String> {
     // Во время блокировки ядро тоже работает, но это не подключение.
-    let blocked = ctx.blocked.load(Ordering::SeqCst) && ctx.core.is_running().await;
-    let connected = !blocked && ctx.core.is_running().await;
+    let running = ctx.core.is_running().await;
+    let blocked = ctx.blocked.load(Ordering::SeqCst) && running;
+    let connected = !blocked && running && ctx.session.lock().unwrap().is_some();
     let s = ctx.store.lock().unwrap().clone();
     Ok(StateView {
         profiles: s.profiles,
@@ -422,17 +423,31 @@ fn set_proxy_only(ctx: State<'_, AppCtx>, value: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn ping_all(app: AppHandle) -> Result<HashMap<String, Option<u32>>, String> {
+async fn ping_all(
+    app: AppHandle,
+    subscription_id: Option<String>,
+) -> Result<HashMap<String, Option<u32>>, String> {
     let ctx = app.state::<AppCtx>();
     let _probe = ctx.probe_lock.lock().await;
-    measure_servers(&app, &ctx).await
+    measure_servers(&app, &ctx, subscription_id.as_deref()).await
 }
 
 async fn measure_servers(
     app: &AppHandle,
     ctx: &AppCtx,
+    subscription_id: Option<&str>,
 ) -> Result<HashMap<String, Option<u32>>, String> {
-    let profiles: Vec<Profile> = ctx.store.lock().unwrap().profiles.clone();
+    let profiles: Vec<Profile> = ctx
+        .store
+        .lock()
+        .unwrap()
+        .profiles
+        .iter()
+        .filter(|profile| {
+            subscription_id.is_none_or(|id| profile.subscription_id.as_deref() == Some(id))
+        })
+        .cloned()
+        .collect();
     if profiles.is_empty() {
         return Ok(HashMap::new());
     }
@@ -450,11 +465,19 @@ async fn measure_servers(
         )
         .await?;
     let results: HashMap<_, _> = profiles.into_iter().map(|p| p.id).zip(delays).collect();
-    *ctx.unavailable_servers.lock().unwrap() = results
-        .iter()
-        .filter(|(_, delay)| delay.is_none())
-        .map(|(id, _)| id.clone())
-        .collect();
+    {
+        let mut unavailable = ctx.unavailable_servers.lock().unwrap();
+        if subscription_id.is_none() {
+            unavailable.clear();
+        }
+        for (id, delay) in &results {
+            if delay.is_none() {
+                unavailable.insert(id.clone());
+            } else {
+                unavailable.remove(id);
+            }
+        }
+    }
     refresh_tray_servers(app);
     Ok(results)
 }
@@ -826,7 +849,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     let Ok(_probe) = ctx.probe_lock.try_lock() else {
                         return;
                     };
-                    if let Err(error) = measure_servers(&app, &ctx).await {
+                    if let Err(error) = measure_servers(&app, &ctx, None).await {
                         show_tray_error(&app, error);
                     }
                 });
@@ -961,7 +984,12 @@ async fn start_vpn_inner(app: &AppHandle) -> Result<(), String> {
 
     // Сначала с IPv6; если в системе его нет — один повтор без него.
     let mut ipv6 = !ctx.no_ipv6.load(Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    let mut retried_proxy = false;
     let (tags, proxy_port) = loop {
+        if !ctx.wanted.load(Ordering::SeqCst) {
+            return Err("Подключение отменено".into());
+        }
         let (config, tags, proxy_port) = {
             let store = ctx.store.lock().unwrap();
             let targets = store.connect_targets()?;
@@ -1004,7 +1032,28 @@ async fn start_vpn_inner(app: &AppHandle) -> Result<(), String> {
             .start(&Core::binary(), &config_path, &ctx.workdir, sink.clone())
             .await
         {
-            Ok(()) => break (tags, proxy_port),
+            Ok(()) => {
+                #[cfg(target_os = "macos")]
+                if let Some(port) = proxy_port {
+                    if let Err(error) = sysproxy::verify_macos_proxy(port).await {
+                        ctx.core.stop().await;
+                        ctx.end_session();
+                        if ctx.wanted.load(Ordering::SeqCst) && !retried_proxy {
+                            retried_proxy = true;
+                            // sing-box может пропустить настройку прокси, пока
+                            // ещё не определён сетевой интерфейс по умолчанию.
+                            continue;
+                        }
+                        if ctx.blocked.load(Ordering::SeqCst) && ctx.wanted.load(Ordering::SeqCst) {
+                            engage_killswitch(app).await;
+                        } else {
+                            set_connected(app, false);
+                        }
+                        return Err(error);
+                    }
+                }
+                break (tags, proxy_port);
+            }
             Err(e) if ipv6 && proxy_port.is_none() && ipv6_unsupported(&e) => {
                 ctx.no_ipv6.store(true, Ordering::SeqCst);
                 ipv6 = false;

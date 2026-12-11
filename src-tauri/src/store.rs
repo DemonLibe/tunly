@@ -163,7 +163,9 @@ impl Store {
             subscriptions,
             routing,
             selected,
-            proxy_only: value["proxyOnly"].as_bool().unwrap_or(false),
+            proxy_only: value["proxyOnly"]
+                .as_bool()
+                .unwrap_or(cfg!(target_os = "macos")),
             hide_tray_servers: value["hideTrayServers"].as_bool().unwrap_or(false),
             settings: part("settings")
                 .and_then(|v| serde_json::from_value(v).ok())

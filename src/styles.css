@@ -550,3 +550,9 @@ button.unblock {
   background: var(--surface);
 }
 .subscription-rename-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 3px; }
+
+.subscription-ping {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 5px 12px; margin: 7px 2px 0;
+}
+.subscription-ping button.link { color: var(--accent); }

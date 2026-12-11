@@ -83,7 +83,6 @@ pub fn build_config(
         vec![json!({
             "type": "tun",
             "tag": "tun-in",
-            "interface_name": "tunly0",
             "address": address,
             "mtu": 9000,
             "auto_route": true,
@@ -832,6 +831,8 @@ tuic://3f6c1a4e-6f1e-4b35-9a9e-1c2d3e4f5a6b:pw@u.example:443?congestion_control=
         let tun = &cfg["inbounds"][0];
         assert_eq!(tun["address"], json!(["172.19.0.1/30"]));
         assert_eq!(tun["strict_route"], false);
+        // sing-box выбирает свободное системное имя, включая utunN на macOS.
+        assert!(tun.get("interface_name").is_none());
     }
 
     #[test]

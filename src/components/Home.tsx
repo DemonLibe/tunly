@@ -58,6 +58,7 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
   const profilesKey = state.profiles.map((p) => p.id).join(",");
   const [pings, setPings] = useState(pingCache.pings);
   const [pinging, setPinging] = useState(false);
+  const [checkingSubscription, setCheckingSubscription] = useState<string | null>(null);
   const [pingError, setPingError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [sortByPing, setSortByPing] = useState(() => localStorage.getItem(SORT_KEY) === "1");
@@ -104,6 +105,21 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
       setPingError(errorText(e));
     } finally {
       setPinging(false);
+    }
+  };
+
+  const measureSubscription = async (id: string) => {
+    setCheckingSubscription(id);
+    setPingError(null);
+    try {
+      const result = await api.pingAll(id);
+      const merged = { ...pingCache.pings, ...result };
+      pingCache = { ...pingCache, pings: merged };
+      setPings(merged);
+    } catch (error) {
+      setPingError(errorText(error));
+    } finally {
+      setCheckingSubscription(null);
     }
   };
 
@@ -175,13 +191,12 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
     return [...found].sort((a, b) => rank(a) - rank(b));
   };
 
-  const allGroups: { title: string; sub?: Subscription; items: Profile[] }[] = [
+  const allGroups: { title: string; sub?: Subscription; items: Profile[]; members?: Profile[] }[] = [
     { title: "Мои серверы", items: visible(state.profiles.filter((p) => !p.subscriptionId)) },
-    ...state.subscriptions.map((s) => ({
-      title: s.customName ?? s.name,
-      sub: s,
-      items: visible(state.profiles.filter((p) => p.subscriptionId === s.id)),
-    })),
+    ...state.subscriptions.map((s) => {
+      const members = state.profiles.filter((p) => p.subscriptionId === s.id);
+      return { title: s.customName ?? s.name, sub: s, items: visible(members), members };
+    }),
   ];
   // Пустая подписка остаётся видна — иначе её нельзя ни обновить, ни удалить.
   const groups = allGroups.filter((g) => g.items.length > 0 || (g.sub && !needle));
@@ -226,6 +241,8 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
               </span>
             ) : ip === "loading" ? (
               <span className="chip">Проверяю IP…</span>
+            ) : ip === "unavailable" ? (
+              <span className="chip">Не удалось проверить внешний IP</span>
             ) : ip ? (
               <span className="chip" title="Таким ваш адрес видят сайты">
                 Ваш IP: {ip.ip}
@@ -265,7 +282,7 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
             </>
           )}
           <div className="current-actions">
-            <button className="icon-btn" onClick={measure} disabled={pinging} title="Проверить задержку серверов">
+            <button className="icon-btn" onClick={measure} disabled={pinging || checkingSubscription !== null} title="Проверить задержку серверов">
               <span className={pinging ? "spin" : ""}>
                 <GaugeIcon size={18} />
               </span>
@@ -325,6 +342,8 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
 
         {groups.map((g) => {
           const subscription = g.sub;
+          const members = g.members ?? [];
+          const bestPing = subscriptionPing(members, pings);
           const listId = subscription ? `subscription-servers-${subscription.id}` : undefined;
           const expanded = !subscription || Boolean(needle) || !collapsedSubscriptions.has(subscription.id);
           return (
@@ -395,7 +414,25 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
                   </div>
                 </form>
               )}
-              {subscription && <SubscriptionInfo sub={subscription} />}
+              {subscription && (
+                <>
+                  <SubscriptionInfo sub={subscription} />
+                  <div className="subscription-ping">
+                    <button className="link" type="button"
+                      aria-label={`Проверить задержку: ${g.title}`}
+                      disabled={pinging || checkingSubscription !== null || members.length === 0}
+                      onClick={() => void measureSubscription(subscription.id)}>
+                      <GaugeIcon size={15} />
+                      Проверить задержку
+                    </button>
+                    <span className="muted small" role="status">
+                      {checkingSubscription === subscription.id ? "Замер…" : bestPing === null
+                        ? "Серверы недоступны"
+                        : bestPing === undefined ? "Нет замера" : `Лучший пинг: ${bestPing} мс`}
+                    </span>
+                  </div>
+                </>
+              )}
               <div id={listId} hidden={!expanded}>
                 <ul className="servers">
                   {g.items.map((p) => (
@@ -404,7 +441,7 @@ export function Home({ state, busy, run, notify, connectedSince, reconnectIfNeed
                       profile={p}
                       selected={isSelected({ kind: "profile", id: p.id })}
                       open={openId === p.id}
-                      ping={<Ping value={pings[p.id]} pending={pinging && !(p.id in pings)} />}
+                      ping={<Ping value={pings[p.id]} pending={(pinging || (checkingSubscription !== null && checkingSubscription === p.subscriptionId)) && !(p.id in pings)} />}
                       onSelect={() => !busy && choose({ kind: "profile", id: p.id })}
                       onToggle={() => setOpenId(openId === p.id ? null : p.id)}
                       onRename={(name) => run(() => api.renameProfile(p.id, name))}
@@ -649,6 +686,16 @@ function Timer({ since }: { since: number }) {
 }
 
 /** «Реальная задержка»: время HEAD-запроса через сервер, а не TCP-пинг до IP. */
+function subscriptionPing(profiles: Profile[], pings: Record<string, number | null>) {
+  let best: number | undefined;
+  for (const profile of profiles) {
+    const delay = pings[profile.id];
+    if (typeof delay === "number") best = best === undefined ? delay : Math.min(best, delay);
+  }
+  if (best !== undefined) return best;
+  return profiles.length > 0 && profiles.every((profile) => pings[profile.id] === null) ? null : undefined;
+}
+
 function Ping({ value, pending }: { value: number | null | undefined; pending: boolean }) {
   if (pending) return <span className="ping muted">…</span>;
   if (value === undefined) return null;
@@ -714,20 +761,20 @@ function useTraffic(connected: boolean): Traffic | null {
  * Внешний IP после подключения — видно, что VPN действительно работает.
  * Перепроверяется, когда «Авто» переключается на другой сервер.
  */
-function useExternalIp(enabled: boolean, server: string | null): IpInfo | "loading" | null {
-  const [ip, setIp] = useState<IpInfo | "loading" | null>(null);
+function useExternalIp(enabled: boolean, server: string | null) {
+  const [ip, setIp] = useState<IpInfo | "loading" | "unavailable" | null>(null);
   const request = useRef(0);
   useEffect(() => {
+    const id = ++request.current;
     if (!enabled) {
       setIp(null);
       return;
     }
-    const id = ++request.current;
-    setIp((prev) => prev ?? "loading");
+    setIp("loading");
     // Небольшая пауза: сразу после запуска туннель ещё поднимается.
     const timer = window.setTimeout(async () => {
       const info = await api.externalIp().catch(() => null);
-      if (request.current === id) setIp(info);
+      if (request.current === id) setIp(info ?? "unavailable");
     }, 1500);
     return () => window.clearTimeout(timer);
   }, [enabled, server]);

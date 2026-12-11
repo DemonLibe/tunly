@@ -128,7 +128,7 @@ export const api = {
   setRouting: (routing: RoutingSettings) =>
     invoke<{ routing: RoutingSettings; rejected: string[] }>("set_routing", { routing }),
   setProxyOnly: (value: boolean) => invoke<void>("set_proxy_only", { value }),
-  pingAll: () => invoke<Record<string, number | null>>("ping_all"),
+  pingAll: (subscriptionId?: string) => invoke<Record<string, number | null>>("ping_all", { subscriptionId }),
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
   getLogs: () => invoke<string[]>("get_logs"),

@@ -75,3 +75,99 @@ pub fn clear_if_ours(port: u16) {
 /// возвращает настройки прокси.
 #[cfg(not(windows))]
 pub fn clear_if_ours(_port: u16) {}
+
+/// Убеждаемся, что macOS направляет HTTP(S) через локальный прокси Tunly.
+#[cfg(target_os = "macos")]
+pub async fn verify_macos_proxy(port: u16) -> Result<(), String> {
+    use std::time::Duration;
+
+    // Между запуском sing-box и обновлением Dynamic Store бывает задержка.
+    for _ in 0..8 {
+        let output = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::process::Command::new("/usr/sbin/scutil")
+                .arg("--proxy")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(output)) = output {
+            if output.status.success()
+                && macos_proxy_matches(&String::from_utf8_lossy(&output.stdout), port)
+            {
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    Err(format!(
+        "macOS не активировала HTTP- и HTTPS-прокси Tunly (127.0.0.1:{port}). \
+        Проверьте раздел «Сеть → Подробнее → Прокси» текущего подключения, \
+        а также настройки другого VPN или автоматического прокси, затем повторите подключение."
+    ))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_proxy_matches(output: &str, port: u16) -> bool {
+    let mut fields = std::collections::HashMap::new();
+    let mut depth = 0usize;
+    for line in output.lines().map(str::trim) {
+        if line.ends_with('{') {
+            depth += 1;
+        } else if line == "}" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 1 {
+            if let Some((key, value)) = line.split_once(" : ") {
+                fields.insert(key, value);
+            }
+        }
+    }
+
+    [
+        ("HTTPEnable", "HTTPProxy", "HTTPPort"),
+        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
+    ]
+    .into_iter()
+    .all(|(enabled, host, port_key)| {
+        fields.get(enabled) == Some(&"1")
+            && fields.get(host) == Some(&"127.0.0.1")
+            && fields
+                .get(port_key)
+                .and_then(|value| value.parse::<u16>().ok())
+                == Some(port)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::macos_proxy_matches;
+
+    #[test]
+    fn checks_both_effective_proxies_and_ignores_scoped_values() {
+        let active = r#"<dictionary> {
+            HTTPEnable : 1
+            HTTPProxy : 127.0.0.1
+            HTTPPort : 2080
+            HTTPSEnable : 1
+            HTTPSProxy : 127.0.0.1
+            HTTPSPort : 2080
+            __SCOPED__ : <dictionary> {
+                en1 : <dictionary> {
+                    HTTPSEnable : 0
+                    HTTPSPort : 8080
+                }
+            }
+        }"#;
+        assert!(macos_proxy_matches(active, 2080));
+        assert!(!macos_proxy_matches(active, 8080));
+        assert!(!macos_proxy_matches(
+            &active.replacen("HTTPSEnable : 1", "HTTPSEnable : 0", 1),
+            2080
+        ));
+        assert!(!macos_proxy_matches(
+            &active.replacen("HTTPSProxy : 127.0.0.1", "HTTPSProxy : 192.0.2.1", 1),
+            2080
+        ));
+    }
+}

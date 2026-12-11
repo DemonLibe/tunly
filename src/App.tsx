@@ -186,7 +186,7 @@ export default function App() {
         </div>
         <div className={`pill ${state.connected ? "on" : ""} ${state.blocked ? "blocked" : ""}`}>
           <span className="pill-dot" />
-          {state.connected ? "Защищено" : state.blocked ? "Заблокировано" : "Отключено"}
+          {state.connected ? (state.proxyOnly ? "Прокси включён" : "Подключено") : state.blocked ? "Заблокировано" : "Отключено"}
         </div>
       </header>
 
